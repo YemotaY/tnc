@@ -1,0 +1,298 @@
+// ============================================================================
+// tnC Test Suite — Threading, Synchronization, and System Tests
+// ============================================================================
+// Tests for std.thread, std.os time functions, and production features.
+
+use std.test;
+use std.os;
+use std.mem;
+use std.math;
+use std.str;
+use std.io;
+use std.thread;
+
+// ---- isqrt tests for prime sieve use case ----
+
+fn test_isqrt_for_primes() {
+    test.suite("math.isqrt (prime-sieve use)");
+
+    test.check_eq_u64("isqrt(4)", math.isqrt(4), 2);
+    test.check_eq_u64("isqrt(9)", math.isqrt(9), 3);
+    test.check_eq_u64("isqrt(16)", math.isqrt(16), 4);
+    test.check_eq_u64("isqrt(25)", math.isqrt(25), 5);
+    test.check_eq_u64("isqrt(49)", math.isqrt(49), 7);
+    test.check_eq_u64("isqrt(100)", math.isqrt(100), 10);
+    test.check_eq_u64("isqrt(10000)", math.isqrt(10000), 100);
+    test.check_eq_u64("isqrt(1000000)", math.isqrt(1000000), 1000);
+
+    // Non-perfect squares should round down
+    test.check_eq_u64("isqrt(2)", math.isqrt(2), 1);
+    test.check_eq_u64("isqrt(3)", math.isqrt(3), 1);
+    test.check_eq_u64("isqrt(8)", math.isqrt(8), 2);
+    test.check_eq_u64("isqrt(15)", math.isqrt(15), 3);
+    test.check_eq_u64("isqrt(99)", math.isqrt(99), 9);
+
+    // Edge cases
+    test.check_eq_u64("isqrt(0)", math.isqrt(0), 0);
+    test.check_eq_u64("isqrt(1)", math.isqrt(1), 1);
+}
+
+// ---- clock_gettime test ----
+
+fn test_clock_gettime() {
+    test.suite("os.clock_gettime");
+
+    var ts: os.Timespec;
+    let ret = os.clock_gettime(os.CLOCK_MONOTONIC, &mut ts);
+    test.check_eq_i64("clock_gettime returns 0", @as(i64, ret), 0);
+    test.check("clock_gettime: tv_sec > 0", ts.tv_sec > 0);
+    test.check("clock_gettime: tv_nsec >= 0", ts.tv_nsec >= 0);
+    test.check("clock_gettime: tv_nsec < 1e9", ts.tv_nsec < 1000000000);
+
+    // Two consecutive reads: second should be >= first
+    var ts2: os.Timespec;
+    os.clock_gettime(os.CLOCK_MONOTONIC, &mut ts2);
+    let ns1 = os.timespec_to_ns(&ts);
+    let ns2 = os.timespec_to_ns(&ts2);
+    test.check("clock_gettime: monotonic", ns2 >= ns1);
+}
+
+// ---- Mutex test (single-threaded) ----
+
+fn test_mutex_single_thread() {
+    test.suite("thread.Mutex (single-thread)");
+
+    var m = thread.Mutex.new();
+    test.check_eq_i64("Mutex: initial state unlocked", @as(i64, m.state), 0);
+
+    // try_lock should succeed
+    test.check_eq_bool("Mutex: try_lock succeeds", m.try_lock(), true);
+
+    // try_lock again should fail (already locked)
+    test.check_eq_bool("Mutex: try_lock fails when locked", m.try_lock(), false);
+
+    // unlock
+    m.unlock();
+
+    // try_lock should succeed again
+    test.check_eq_bool("Mutex: try_lock after unlock", m.try_lock(), true);
+    m.unlock();
+
+    // lock/unlock cycle
+    m.lock();
+    m.unlock();
+    test.check("Mutex: lock/unlock cycle OK", true);
+
+    m.destroy();
+}
+
+// ---- Atomic operations test ----
+
+fn test_atomics() {
+    test.suite("thread.atomics");
+
+    var val: i32 = 0;
+
+    // atomic_store + atomic_load
+    thread.atomic_store(&mut val, 42);
+    test.check_eq_i64("atomic_store/load", @as(i64, thread.atomic_load(&mut val)), 42);
+
+    // atomic_cmpxchg: success case
+    let old = thread.atomic_cmpxchg(&mut val, 42, 100);
+    test.check_eq_i64("cmpxchg success: old", @as(i64, old), 42);
+    test.check_eq_i64("cmpxchg success: new", @as(i64, thread.atomic_load(&mut val)), 100);
+
+    // atomic_cmpxchg: failure case
+    let old2 = thread.atomic_cmpxchg(&mut val, 42, 200);
+    test.check_eq_i64("cmpxchg fail: old unchanged", @as(i64, old2), 100);
+    test.check_eq_i64("cmpxchg fail: val unchanged", @as(i64, thread.atomic_load(&mut val)), 100);
+
+    // atomic_xchg
+    let old3 = thread.atomic_xchg(&mut val, 999);
+    test.check_eq_i64("xchg: old", @as(i64, old3), 100);
+    test.check_eq_i64("xchg: new", @as(i64, thread.atomic_load(&mut val)), 999);
+
+    // atomic_add
+    thread.atomic_store(&mut val, 10);
+    let added = thread.atomic_add(&mut val, 5);
+    test.check_eq_i64("atomic_add: old", @as(i64, added), 10);
+    test.check_eq_i64("atomic_add: new", @as(i64, thread.atomic_load(&mut val)), 15);
+}
+
+// ---- str.from_cstr / cstr_to_i64 tests ----
+
+fn test_str_cstr() {
+    test.suite("str.from_cstr / cstr_to_i64");
+
+    let cs = "hello\0".ptr;
+    let s = str.from_cstr(cs);
+    test.check_eq_u64("from_cstr: len", @as(u64, s.len), 5);
+    test.check_eq_bool("from_cstr: content", str.eq(s, "hello"), true);
+
+    test.check_eq_i64("cstr_to_i64: positive", str.cstr_to_i64("12345\0".ptr), 12345);
+    test.check_eq_i64("cstr_to_i64: negative", str.cstr_to_i64("-42\0".ptr), -42);
+    test.check_eq_i64("cstr_to_i64: zero", str.cstr_to_i64("0\0".ptr), 0);
+    test.check_eq_i64("cstr_to_i64: invalid", str.cstr_to_i64("abc\0".ptr), 0);
+}
+
+// ---- Realloc stress test ----
+
+fn test_realloc_growth() {
+    test.suite("mem.realloc (growth pattern)");
+
+    // Simulate the prime sieve's realloc pattern
+    var buf = @as(*mut i64, mem.alloc_raw(8 * 16));  // start with 16 slots
+    var cap: usize = 16;
+    var count: usize = 0;
+
+    // Fill and grow several times
+    for var i: i64 = 0; i < 1000; i = i + 1 {
+        if count >= cap {
+            let new_cap = cap * 2;
+            buf = @as(*mut i64, mem.realloc(@as(*mut u8, buf), cap * 8, new_cap * 8));
+            cap = new_cap;
+        }
+        buf[count] = i * i;
+        count = count + 1;
+    }
+
+    test.check_eq_u64("realloc: count", @as(u64, count), 1000);
+    test.check_eq_i64("realloc: buf[0]", buf[0], 0);
+    test.check_eq_i64("realloc: buf[10]", buf[10], 100);
+    test.check_eq_i64("realloc: buf[999]", buf[999], 998001);
+    test.check("realloc: cap grew", cap >= 1000);
+
+    mem.free(@as(*mut u8, buf));
+}
+
+// ---- is_prime correctness check (single-threaded) ----
+
+fn is_prime(n: i64) -> bool {
+    if n < 2 { return false; }
+    if n == 2 { return true; }
+    if n % 2 == 0 { return false; }
+    let limit = @as(i64, math.isqrt(@as(u64, n)));
+    var i: i64 = 3;
+    while i <= limit {
+        if n % i == 0 { return false; }
+        i = i + 2;
+    }
+    return true;
+}
+
+fn test_is_prime() {
+    test.suite("is_prime correctness");
+
+    // Known primes
+    test.check_eq_bool("is_prime(2)", is_prime(2), true);
+    test.check_eq_bool("is_prime(3)", is_prime(3), true);
+    test.check_eq_bool("is_prime(5)", is_prime(5), true);
+    test.check_eq_bool("is_prime(7)", is_prime(7), true);
+    test.check_eq_bool("is_prime(11)", is_prime(11), true);
+    test.check_eq_bool("is_prime(13)", is_prime(13), true);
+    test.check_eq_bool("is_prime(97)", is_prime(97), true);
+    test.check_eq_bool("is_prime(7919)", is_prime(7919), true);
+
+    // Known non-primes
+    test.check_eq_bool("is_prime(0)", is_prime(0), false);
+    test.check_eq_bool("is_prime(1)", is_prime(1), false);
+    test.check_eq_bool("is_prime(4)", is_prime(4), false);
+    test.check_eq_bool("is_prime(6)", is_prime(6), false);
+    test.check_eq_bool("is_prime(9)", is_prime(9), false);
+    test.check_eq_bool("is_prime(100)", is_prime(100), false);
+    test.check_eq_bool("is_prime(7917)", is_prime(7917), false);
+
+    // Count primes up to 100 (should be 25)
+    var count: i64 = 0;
+    for var n: i64 = 2; n <= 100; n = n + 1 {
+        if is_prime(n) { count = count + 1; }
+    }
+    test.check_eq_i64("primes <= 100", count, 25);
+}
+
+// ---- File I/O test ----
+
+fn test_file_io() {
+    test.suite("io.File (write/read roundtrip)");
+
+    // Write a test file
+    let path = "/tmp/tnc_test_io.txt\0".ptr;
+    var f = io.File.create(path, 0o644);
+    test.check("File.create: fd >= 0", f.fd >= 0);
+
+    var w = f.writer();
+    w.write_str("line1\n");
+    w.write_i64(42);
+    w.write_byte('\n');
+    w.write_str("line3\n");
+    w.flush();
+    f.close();
+
+    // Read it back
+    let content = io.read_file(str.from_cstr(path));
+    match content {
+        Result.Ok(data) => {
+            test.check("read_file: starts with line1", str.starts_with(data, "line1"));
+            test.check("read_file: contains 42", str.contains(data, "42"));
+        },
+        Result.Err(_) => {
+            test.check("read_file: should succeed", false);
+        },
+    }
+
+    // Clean up
+    os.unlink(path);
+}
+
+// ---- Writer formatting test ----
+
+fn test_writer_formatting() {
+    test.suite("io.Writer formatting");
+
+    // Test write_i64 and write_u64 via StringBuilder equivalent
+    // We'll write to a temp file and read back
+    let path = "/tmp/tnc_test_fmt.txt\0".ptr;
+    var f = io.File.create(path, 0o644);
+    var w = f.writer();
+
+    w.write_str("Found ");
+    w.write_i64(25);
+    w.write_str(" prime numbers up to ");
+    w.write_i64(100);
+    w.write_byte('\n');
+    w.write_str("Time: ");
+    w.write_fixed(1, 2345, 10000);
+    w.write_str(" seconds\n");
+    w.flush();
+    f.close();
+
+    let content = io.read_file(str.from_cstr(path));
+    match content {
+        Result.Ok(data) => {
+            test.check("fmt: Found prefix", str.starts_with(data, "Found 25"));
+            test.check("fmt: contains prime numbers", str.contains(data, "prime numbers up to 100"));
+            test.check("fmt: contains Time", str.contains(data, "Time:"));
+        },
+        Result.Err(_) => {
+            test.check("fmt: read should succeed", false);
+        },
+    }
+
+    os.unlink(path);
+}
+
+// ---- Main ----
+
+@[export("main")]
+fn main() -> i32 {
+    test_isqrt_for_primes();
+    test_clock_gettime();
+    test_mutex_single_thread();
+    test_atomics();
+    test_str_cstr();
+    test_realloc_growth();
+    test_is_prime();
+    test_file_io();
+    test_writer_formatting();
+    return test.summary();
+}

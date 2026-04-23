@@ -1,0 +1,287 @@
+// ============================================================================
+// tnC Standard Library — Complex (<complex.h> equivalent)
+// ============================================================================
+// Complex number arithmetic built on std.math. No libc.
+
+mod std.complex;
+
+import std.math;
+
+// ============================================================================
+// Complex types
+// ============================================================================
+
+pub struct Complex64 {
+    re: f64,
+    im: f64,
+}
+
+pub struct Complex32 {
+    re: f32,
+    im: f32,
+}
+
+// ============================================================================
+// Construction
+// ============================================================================
+
+pub fn complex(re: f64, im: f64) -> Complex64 {
+    return Complex64 { re: re, im: im };
+}
+
+pub fn complexf(re: f32, im: f32) -> Complex32 {
+    return Complex32 { re: re, im: im };
+}
+
+// ============================================================================
+// Component access (creal, cimag)
+// ============================================================================
+
+pub fn creal(z: Complex64) -> f64 { return z.re; }
+pub fn crealf(z: Complex32) -> f32 { return z.re; }
+pub fn cimag(z: Complex64) -> f64 { return z.im; }
+pub fn cimagf(z: Complex32) -> f32 { return z.im; }
+
+// ============================================================================
+// Absolute value and argument
+// ============================================================================
+
+pub fn cabs(z: Complex64) -> f64 {
+    return math.hypot(z.re, z.im);
+}
+
+pub fn cabsf(z: Complex32) -> f32 {
+    return @as(f32, cabs(complex(@as(f64, z.re), @as(f64, z.im))));
+}
+
+pub fn carg(z: Complex64) -> f64 {
+    return math.atan2(z.im, z.re);
+}
+
+pub fn cargf(z: Complex32) -> f32 {
+    return @as(f32, carg(complex(@as(f64, z.re), @as(f64, z.im))));
+}
+
+// ============================================================================
+// Arithmetic
+// ============================================================================
+
+pub fn cadd(a: Complex64, b: Complex64) -> Complex64 {
+    return complex(a.re + b.re, a.im + b.im);
+}
+
+pub fn csub(a: Complex64, b: Complex64) -> Complex64 {
+    return complex(a.re - b.re, a.im - b.im);
+}
+
+pub fn cmul(a: Complex64, b: Complex64) -> Complex64 {
+    return complex(a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re);
+}
+
+pub fn cdiv(a: Complex64, b: Complex64) -> Complex64 {
+    let denom = b.re * b.re + b.im * b.im;
+    return complex((a.re * b.re + a.im * b.im) / denom,
+                   (a.im * b.re - a.re * b.im) / denom);
+}
+
+pub fn cneg(z: Complex64) -> Complex64 {
+    return complex(-z.re, -z.im);
+}
+
+// ============================================================================
+// Conjugate
+// ============================================================================
+
+pub fn conj(z: Complex64) -> Complex64 {
+    return complex(z.re, -z.im);
+}
+
+pub fn conjf(z: Complex32) -> Complex32 {
+    return complexf(z.re, -z.im);
+}
+
+// ============================================================================
+// Projection (cproj)
+// ============================================================================
+
+pub fn cproj(z: Complex64) -> Complex64 {
+    if math.isinf(z.re) or math.isinf(z.im) {
+        return complex(math.INFINITY, math.copysign(0.0, z.im));
+    }
+    return z;
+}
+
+pub fn cprojf(z: Complex32) -> Complex32 {
+    if math.isinff(z.re) or math.isinff(z.im) {
+        return complexf(@as(f32, math.INFINITY), @as(f32, math.copysign(0.0, @as(f64, z.im))));
+    }
+    return z;
+}
+
+// ============================================================================
+// Exponential & logarithm
+// ============================================================================
+
+pub fn cexp(z: Complex64) -> Complex64 {
+    let r = math.exp(z.re);
+    return complex(r * math.cos(z.im), r * math.sin(z.im));
+}
+
+pub fn cexpf(z: Complex32) -> Complex32 {
+    let r = cexp(complex(@as(f64, z.re), @as(f64, z.im)));
+    return complexf(@as(f32, r.re), @as(f32, r.im));
+}
+
+pub fn clog(z: Complex64) -> Complex64 {
+    return complex(math.log(cabs(z)), carg(z));
+}
+
+pub fn clogf(z: Complex32) -> Complex32 {
+    let r = clog(complex(@as(f64, z.re), @as(f64, z.im)));
+    return complexf(@as(f32, r.re), @as(f32, r.im));
+}
+
+// ============================================================================
+// Power
+// ============================================================================
+
+pub fn cpow(base: Complex64, exp: Complex64) -> Complex64 {
+    // base^exp = exp(exp * log(base))
+    if base.re == 0.0 and base.im == 0.0 { return complex(0.0, 0.0); }
+    return cexp(cmul(exp, clog(base)));
+}
+
+pub fn cpowf(base: Complex32, exp: Complex32) -> Complex32 {
+    let b = complex(@as(f64, base.re), @as(f64, base.im));
+    let e = complex(@as(f64, exp.re), @as(f64, exp.im));
+    let r = cpow(b, e);
+    return complexf(@as(f32, r.re), @as(f32, r.im));
+}
+
+// ============================================================================
+// Square root
+// ============================================================================
+
+pub fn csqrt(z: Complex64) -> Complex64 {
+    if z.re == 0.0 and z.im == 0.0 { return complex(0.0, 0.0); }
+    let r = cabs(z);
+    let re = math.sqrt((r + z.re) * 0.5);
+    let im = math.copysign(math.sqrt((r - z.re) * 0.5), z.im);
+    return complex(re, im);
+}
+
+pub fn csqrtf(z: Complex32) -> Complex32 {
+    let r = csqrt(complex(@as(f64, z.re), @as(f64, z.im)));
+    return complexf(@as(f32, r.re), @as(f32, r.im));
+}
+
+// ============================================================================
+// Trigonometric
+// ============================================================================
+
+pub fn csin(z: Complex64) -> Complex64 {
+    // sin(a+bi) = sin(a)cosh(b) + i*cos(a)sinh(b)
+    return complex(math.sin(z.re) * math.cosh(z.im),
+                   math.cos(z.re) * math.sinh(z.im));
+}
+
+pub fn csinf(z: Complex32) -> Complex32 {
+    let r = csin(complex(@as(f64, z.re), @as(f64, z.im)));
+    return complexf(@as(f32, r.re), @as(f32, r.im));
+}
+
+pub fn ccos(z: Complex64) -> Complex64 {
+    // cos(a+bi) = cos(a)cosh(b) - i*sin(a)sinh(b)
+    return complex(math.cos(z.re) * math.cosh(z.im),
+                   -math.sin(z.re) * math.sinh(z.im));
+}
+
+pub fn ccosf(z: Complex32) -> Complex32 {
+    let r = ccos(complex(@as(f64, z.re), @as(f64, z.im)));
+    return complexf(@as(f32, r.re), @as(f32, r.im));
+}
+
+pub fn ctan(z: Complex64) -> Complex64 {
+    return cdiv(csin(z), ccos(z));
+}
+
+pub fn ctanf(z: Complex32) -> Complex32 {
+    let r = ctan(complex(@as(f64, z.re), @as(f64, z.im)));
+    return complexf(@as(f32, r.re), @as(f32, r.im));
+}
+
+// ============================================================================
+// Inverse trigonometric
+// ============================================================================
+
+pub fn casin(z: Complex64) -> Complex64 {
+    // asin(z) = -i * log(iz + sqrt(1 - z^2))
+    let iz = complex(-z.im, z.re);
+    let one = complex(1.0, 0.0);
+    let z2 = cmul(z, z);
+    let inner = csqrt(csub(one, z2));
+    let arg = cadd(iz, inner);
+    let lg = clog(arg);
+    return complex(lg.im, -lg.re); // multiply by -i
+}
+
+pub fn cacos(z: Complex64) -> Complex64 {
+    // acos(z) = pi/2 - asin(z)
+    let as_ = casin(z);
+    return complex(math.PI_2 - as_.re, -as_.im);
+}
+
+pub fn catan(z: Complex64) -> Complex64 {
+    // atan(z) = i/2 * log((1-iz)/(1+iz))
+    let iz = complex(-z.im, z.re);
+    let one = complex(1.0, 0.0);
+    let num = csub(one, iz);
+    let den = cadd(one, iz);
+    let lg = clog(cdiv(num, den));
+    return complex(-lg.im * 0.5, lg.re * 0.5); // multiply by i/2
+}
+
+// ============================================================================
+// Hyperbolic
+// ============================================================================
+
+pub fn csinh(z: Complex64) -> Complex64 {
+    // sinh(a+bi) = sinh(a)cos(b) + i*cosh(a)sin(b)
+    return complex(math.sinh(z.re) * math.cos(z.im),
+                   math.cosh(z.re) * math.sin(z.im));
+}
+
+pub fn ccosh(z: Complex64) -> Complex64 {
+    // cosh(a+bi) = cosh(a)cos(b) + i*sinh(a)sin(b)
+    return complex(math.cosh(z.re) * math.cos(z.im),
+                   math.sinh(z.re) * math.sin(z.im));
+}
+
+pub fn ctanh(z: Complex64) -> Complex64 {
+    return cdiv(csinh(z), ccosh(z));
+}
+
+// ============================================================================
+// Inverse hyperbolic
+// ============================================================================
+
+pub fn casinh(z: Complex64) -> Complex64 {
+    // asinh(z) = log(z + sqrt(z^2 + 1))
+    let one = complex(1.0, 0.0);
+    let inner = csqrt(cadd(cmul(z, z), one));
+    return clog(cadd(z, inner));
+}
+
+pub fn cacosh(z: Complex64) -> Complex64 {
+    // acosh(z) = log(z + sqrt(z-1)*sqrt(z+1))
+    let one = complex(1.0, 0.0);
+    let inner = cmul(csqrt(csub(z, one)), csqrt(cadd(z, one)));
+    return clog(cadd(z, inner));
+}
+
+pub fn catanh(z: Complex64) -> Complex64 {
+    // atanh(z) = 0.5 * log((1+z)/(1-z))
+    let one = complex(1.0, 0.0);
+    let lg = clog(cdiv(cadd(one, z), csub(one, z)));
+    return complex(lg.re * 0.5, lg.im * 0.5);
+}

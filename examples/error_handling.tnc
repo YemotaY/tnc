@@ -1,0 +1,132 @@
+// ============================================================================
+// tnC Example — Error Handling
+// ============================================================================
+// Demonstrates Result, Option, and the ? operator.
+
+use std.io;
+use std.os;
+use std.str;
+
+enum ParseError {
+    Empty,
+    InvalidChar { pos: usize, ch: u8 },
+    Overflow,
+}
+
+fn error_message(e: ParseError) -> []u8 {
+    match e {
+        ParseError.Empty => return "empty input",
+        ParseError.InvalidChar { .. } => return "invalid character",
+        ParseError.Overflow => return "number too large",
+    }
+}
+
+fn parse_positive_int(s: []u8) -> Result[u64, ParseError] {
+    if s.len == 0 {
+        return Result.Err(ParseError.Empty);
+    }
+
+    var result: u64 = 0;
+    for var i: usize = 0; i < s.len; i = i + 1 {
+        if s[i] < '0' or s[i] > '9' {
+            return Result.Err(ParseError.InvalidChar { pos: i, ch: s[i] });
+        }
+        let digit = @as(u64, s[i] - '0');
+        // Check overflow
+        if result > (18446744073709551615 - digit) / 10 {
+            return Result.Err(ParseError.Overflow);
+        }
+        result = result * 10 + digit;
+    }
+    return Result.Ok(result);
+}
+
+fn divide(a: u64, b: u64) -> Result[u64, []u8] {
+    if b == 0 {
+        return Result.Err("division by zero");
+    }
+    return Result.Ok(a / b);
+}
+
+// Uses ? operator for error propagation
+fn parse_and_divide(a_str: []u8, b_str: []u8) -> Result[u64, []u8] {
+    let a = parse_positive_int(a_str).map_err(fn(e: ParseError) -> []u8 {
+        return error_message(e);
+    })?;
+
+    let b = parse_positive_int(b_str).map_err(fn(e: ParseError) -> []u8 {
+        return error_message(e);
+    })?;
+
+    let result = divide(a, b)?;
+    return Result.Ok(result);
+}
+
+// Option chaining example
+fn find_first_digit(s: []u8) -> Option[u8] {
+    for var i: usize = 0; i < s.len; i = i + 1 {
+        if str.is_digit(s[i]) {
+            return Option.Some(s[i]);
+        }
+    }
+    return Option.None;
+}
+
+@[export("main")]
+fn main() -> i32 {
+    var w = io.Writer.new(1);
+
+    // Result examples
+    w.write_str("=== Result Examples ===\n");
+
+    let test_cases = [
+        ("42", "7"),
+        ("100", "0"),
+        ("abc", "5"),
+        ("", "10"),
+        ("99999999999999999999", "1"),
+    ];
+
+    for var i: usize = 0; i < 5; i = i + 1 {
+        let (a, b) = test_cases[i];
+        w.write_str("parse_and_divide(\"");
+        w.write_str(a);
+        w.write_str("\", \"");
+        w.write_str(b);
+        w.write_str("\") = ");
+
+        match parse_and_divide(a, b) {
+            Result.Ok(val) => {
+                w.write_str("Ok(");
+                w.write_u64(val);
+                w.write_str(")\n");
+            },
+            Result.Err(msg) => {
+                w.write_str("Err(\"");
+                w.write_str(msg);
+                w.write_str("\")\n");
+            },
+        }
+    }
+
+    // Option examples
+    w.write_str("\n=== Option Examples ===\n");
+    let strings = ["hello", "abc123", "42", "!!!"];
+    for var i: usize = 0; i < 4; i = i + 1 {
+        w.write_str("first digit in \"");
+        w.write_str(strings[i]);
+        w.write_str("\": ");
+        match find_first_digit(strings[i]) {
+            Option.Some(d) => {
+                w.write_byte(d);
+                w.write_byte('\n');
+            },
+            Option.None => {
+                w.write_str("None\n");
+            },
+        }
+    }
+
+    w.flush();
+    return 0;
+}

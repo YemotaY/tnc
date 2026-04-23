@@ -1,0 +1,355 @@
+// ============================================================================
+// tnC Standard Library — OS Interface (Linux x86-64 Syscalls)
+// ============================================================================
+// Direct syscall wrappers. No libc dependency.
+
+mod std.os;
+
+// ---- Syscall Numbers (Linux x86-64) ----
+pub const SYS_READ: u64     = 0;
+pub const SYS_WRITE: u64    = 1;
+pub const SYS_OPEN: u64     = 2;
+pub const SYS_CLOSE: u64    = 3;
+pub const SYS_STAT: u64     = 4;
+pub const SYS_FSTAT: u64    = 5;
+pub const SYS_LSTAT: u64    = 6;
+pub const SYS_LSEEK: u64    = 8;
+pub const SYS_MMAP: u64     = 9;
+pub const SYS_MPROTECT: u64 = 10;
+pub const SYS_MUNMAP: u64   = 11;
+pub const SYS_BRK: u64      = 12;
+pub const SYS_IOCTL: u64    = 16;
+pub const SYS_ACCESS: u64   = 21;
+pub const SYS_DUP: u64      = 32;
+pub const SYS_DUP2: u64     = 33;
+pub const SYS_GETPID: u64   = 39;
+pub const SYS_FORK: u64     = 57;
+pub const SYS_EXECVE: u64   = 59;
+pub const SYS_EXIT: u64     = 60;
+pub const SYS_WAIT4: u64    = 61;
+pub const SYS_KILL: u64     = 62;
+pub const SYS_RENAME: u64   = 82;
+pub const SYS_MKDIR: u64    = 83;
+pub const SYS_RMDIR: u64    = 84;
+pub const SYS_UNLINK: u64   = 87;
+pub const SYS_CHMOD: u64    = 90;
+pub const SYS_CLONE: u64    = 56;
+pub const SYS_GETCWD: u64   = 79;
+pub const SYS_CHDIR: u64    = 80;
+pub const SYS_GETTID: u64   = 186;
+pub const SYS_FUTEX: u64    = 202;
+pub const SYS_SET_TID_ADDRESS: u64 = 218;
+pub const SYS_CLOCK_GETTIME: u64   = 228;
+
+// Open flags
+pub const O_RDONLY: u32   = 0x0000;
+pub const O_WRONLY: u32   = 0x0001;
+pub const O_RDWR: u32     = 0x0002;
+pub const O_CREAT: u32    = 0x0040;
+pub const O_EXCL: u32     = 0x0080;
+pub const O_TRUNC: u32    = 0x0200;
+pub const O_APPEND: u32   = 0x0400;
+
+// Seek whence
+pub const SEEK_SET: u32 = 0;
+pub const SEEK_CUR: u32 = 1;
+pub const SEEK_END: u32 = 2;
+
+// File descriptors
+pub const STDIN: i32  = 0;
+pub const STDOUT: i32 = 1;
+pub const STDERR: i32 = 2;
+
+// Mmap flags
+pub const PROT_NONE: u32  = 0x0;
+pub const PROT_READ: u32  = 0x1;
+pub const PROT_WRITE: u32 = 0x2;
+pub const PROT_EXEC: u32  = 0x4;
+pub const MAP_PRIVATE: u32   = 0x02;
+pub const MAP_FIXED: u32     = 0x10;
+pub const MAP_ANONYMOUS: u32 = 0x20;
+pub const MAP_STACK: u32     = 0x20000;
+
+// Clone flags (for thread creation)
+pub const CLONE_VM: u64             = 0x00000100;
+pub const CLONE_FS: u64             = 0x00000200;
+pub const CLONE_FILES: u64          = 0x00000400;
+pub const CLONE_SIGHAND: u64        = 0x00000800;
+pub const CLONE_THREAD: u64         = 0x00010000;
+pub const CLONE_SYSVSEM: u64        = 0x00040000;
+pub const CLONE_SETTLS: u64         = 0x00080000;
+pub const CLONE_PARENT_SETTID: u64  = 0x00100000;
+pub const CLONE_CHILD_CLEARTID: u64 = 0x00200000;
+pub const SIGCHLD: u64 = 17;
+
+// Futex operations
+pub const FUTEX_WAIT: u64 = 0;
+pub const FUTEX_WAKE: u64 = 1;
+pub const FUTEX_PRIVATE_FLAG: u64 = 128;
+pub const FUTEX_WAIT_PRIVATE: u64 = 0 + 128;
+pub const FUTEX_WAKE_PRIVATE: u64 = 1 + 128;
+
+// Clock IDs
+pub const CLOCK_REALTIME: u64  = 0;
+pub const CLOCK_MONOTONIC: u64 = 1;
+pub const CLOCK_PROCESS_CPUTIME_ID: u64 = 2;
+pub const CLOCK_THREAD_CPUTIME_ID: u64  = 3;
+
+// Timespec struct for clock_gettime
+pub struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+// ---- Inline syscall wrappers ----
+
+pub fn syscall0(nr: u64) -> i64 {
+    var ret: i64;
+    asm {
+        "mov rax, {nr}"
+        "syscall"
+        "mov {ret}, rax"
+        : ret
+        : nr
+        : "rcx", "r11"
+    }
+    return ret;
+}
+
+pub fn syscall1(nr: u64, a1: u64) -> i64 {
+    var ret: i64;
+    asm {
+        "mov rax, {nr}"
+        "mov rdi, {a1}"
+        "syscall"
+        "mov {ret}, rax"
+        : ret
+        : nr, a1
+        : "rcx", "r11"
+    }
+    return ret;
+}
+
+pub fn syscall2(nr: u64, a1: u64, a2: u64) -> i64 {
+    var ret: i64;
+    asm {
+        "mov rax, {nr}"
+        "mov rdi, {a1}"
+        "mov rsi, {a2}"
+        "syscall"
+        "mov {ret}, rax"
+        : ret
+        : nr, a1, a2
+        : "rcx", "r11"
+    }
+    return ret;
+}
+
+pub fn syscall3(nr: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+    var ret: i64;
+    asm {
+        "mov rax, {nr}"
+        "mov rdi, {a1}"
+        "mov rsi, {a2}"
+        "mov rdx, {a3}"
+        "syscall"
+        "mov {ret}, rax"
+        : ret
+        : nr, a1, a2, a3
+        : "rcx", "r11"
+    }
+    return ret;
+}
+
+pub fn syscall4(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
+    var ret: i64;
+    asm {
+        "mov rax, {nr}"
+        "mov rdi, {a1}"
+        "mov rsi, {a2}"
+        "mov rdx, {a3}"
+        "mov r10, {a4}"
+        "syscall"
+        "mov {ret}, rax"
+        : ret
+        : nr, a1, a2, a3, a4
+        : "rcx", "r11"
+    }
+    return ret;
+}
+
+pub fn syscall5(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    var ret: i64;
+    asm {
+        "mov rax, {nr}"
+        "mov rdi, {a1}"
+        "mov rsi, {a2}"
+        "mov rdx, {a3}"
+        "mov r10, {a4}"
+        "mov r8, {a5}"
+        "syscall"
+        "mov {ret}, rax"
+        : ret
+        : nr, a1, a2, a3, a4, a5
+        : "rcx", "r11"
+    }
+    return ret;
+}
+
+pub fn syscall6(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64 {
+    var ret: i64;
+    asm {
+        "mov rax, {nr}"
+        "mov rdi, {a1}"
+        "mov rsi, {a2}"
+        "mov rdx, {a3}"
+        "mov r10, {a4}"
+        "mov r8, {a5}"
+        "mov r9, {a6}"
+        "syscall"
+        "mov {ret}, rax"
+        : ret
+        : nr, a1, a2, a3, a4, a5, a6
+        : "rcx", "r11"
+    }
+    return ret;
+}
+
+// ---- Convenience wrappers ----
+
+pub fn exit(code: i32) -> ! {
+    syscall1(SYS_EXIT, @as(u64, code));
+    // unreachable, but to satisfy type system:
+    loop {}
+}
+
+pub fn read(fd: i32, buf: *mut u8, count: usize) -> i64 {
+    return syscall3(SYS_READ, @as(u64, fd), @as(u64, buf), @as(u64, count));
+}
+
+pub fn write(fd: i32, buf: *u8, count: usize) -> i64 {
+    return syscall3(SYS_WRITE, @as(u64, fd), @as(u64, buf), @as(u64, count));
+}
+
+pub fn open(path: *u8, flags: u32, mode: u32) -> i32 {
+    return @as(i32, syscall3(SYS_OPEN, @as(u64, path), @as(u64, flags), @as(u64, mode)));
+}
+
+pub fn close(fd: i32) -> i32 {
+    return @as(i32, syscall1(SYS_CLOSE, @as(u64, fd)));
+}
+
+pub fn lseek(fd: i32, offset: i64, whence: u32) -> i64 {
+    return syscall3(SYS_LSEEK, @as(u64, fd), @as(u64, offset), @as(u64, whence));
+}
+
+pub fn brk(addr: u64) -> u64 {
+    return @as(u64, syscall1(SYS_BRK, addr));
+}
+
+pub fn mmap(addr: u64, length: usize, prot: u32, flags: u32, fd: i32, offset: u64) -> u64 {
+    return @as(u64, syscall6(SYS_MMAP, addr, @as(u64, length),
+                              @as(u64, prot), @as(u64, flags),
+                              @as(u64, fd), offset));
+}
+
+pub fn munmap(addr: u64, length: usize) -> i32 {
+    return @as(i32, syscall2(SYS_MUNMAP, addr, @as(u64, length)));
+}
+
+pub fn getpid() -> i32 {
+    return @as(i32, syscall0(SYS_GETPID));
+}
+
+pub fn fork() -> i32 {
+    return @as(i32, syscall0(SYS_FORK));
+}
+
+pub fn execve(path: *u8, argv: **u8, envp: **u8) -> i32 {
+    return @as(i32, syscall3(SYS_EXECVE, @as(u64, path), @as(u64, argv), @as(u64, envp)));
+}
+
+pub fn mkdir(path: *u8, mode: u32) -> i32 {
+    return @as(i32, syscall2(SYS_MKDIR, @as(u64, path), @as(u64, mode)));
+}
+
+pub fn unlink(path: *u8) -> i32 {
+    return @as(i32, syscall1(SYS_UNLINK, @as(u64, path)));
+}
+
+pub fn rename(oldpath: *u8, newpath: *u8) -> i32 {
+    return @as(i32, syscall2(SYS_RENAME, @as(u64, oldpath), @as(u64, newpath)));
+}
+
+pub fn getcwd(buf: *mut u8, size: usize) -> i64 {
+    return syscall2(SYS_GETCWD, @as(u64, buf), @as(u64, size));
+}
+
+pub fn chdir(path: *u8) -> i32 {
+    return @as(i32, syscall1(SYS_CHDIR, @as(u64, path)));
+}
+
+pub fn chmod(path: *u8, mode: u32) -> i32 {
+    return @as(i32, syscall2(SYS_CHMOD, @as(u64, path), @as(u64, mode)));
+}
+
+pub fn dup(fd: i32) -> i32 {
+    return @as(i32, syscall1(SYS_DUP, @as(u64, fd)));
+}
+
+pub fn dup2(oldfd: i32, newfd: i32) -> i32 {
+    return @as(i32, syscall2(SYS_DUP2, @as(u64, oldfd), @as(u64, newfd)));
+}
+
+// ---- Threading & Synchronization syscalls ----
+
+pub fn gettid() -> i32 {
+    return @as(i32, syscall0(SYS_GETTID));
+}
+
+// clone(flags, child_stack, parent_tid, child_tid, tls)
+// Returns child TID in parent, 0 in child
+pub fn clone(flags: u64, child_stack: u64, parent_tid: *mut i32, child_tid: *mut i32, tls: u64) -> i64 {
+    return syscall5(SYS_CLONE, flags, child_stack,
+                    @as(u64, parent_tid), @as(u64, child_tid), tls);
+}
+
+// futex(uaddr, op, val, timeout, uaddr2, val3)
+pub fn futex(uaddr: *mut i32, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64) -> i64 {
+    return syscall6(SYS_FUTEX, @as(u64, uaddr), op, val, timeout, uaddr2, val3);
+}
+
+// Convenience: futex wait — blocks if *uaddr == expected
+pub fn futex_wait(uaddr: *mut i32, expected: i32) -> i64 {
+    return futex(uaddr, FUTEX_WAIT_PRIVATE, @as(u64, expected), 0, 0, 0);
+}
+
+// Convenience: futex wake — wakes up to n waiters
+pub fn futex_wake(uaddr: *mut i32, n: i32) -> i64 {
+    return futex(uaddr, FUTEX_WAKE_PRIVATE, @as(u64, n), 0, 0, 0);
+}
+
+pub fn set_tid_address(tidptr: *mut i32) -> i64 {
+    return syscall1(SYS_SET_TID_ADDRESS, @as(u64, tidptr));
+}
+
+// ---- Time ----
+
+pub fn clock_gettime(clk_id: u64, tp: *mut Timespec) -> i32 {
+    return @as(i32, syscall2(SYS_CLOCK_GETTIME, clk_id, @as(u64, tp)));
+}
+
+// Returns elapsed nanoseconds for a timespan
+pub fn timespec_to_ns(ts: *Timespec) -> i64 {
+    return ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+// Returns elapsed microseconds
+pub fn timespec_to_us(ts: *Timespec) -> i64 {
+    return ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+// Returns elapsed milliseconds
+pub fn timespec_to_ms(ts: *Timespec) -> i64 {
+    return ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}

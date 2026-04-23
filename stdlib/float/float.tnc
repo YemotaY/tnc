@@ -1,0 +1,67 @@
+// ============================================================================
+// tnC Standard Library — float (<float.h> equivalent)
+// ============================================================================
+// Floating-point type characteristics. No libc.
+// Values for IEEE 754 binary32 (f32) and binary64 (f64).
+
+mod std.float;
+
+// ============================================================================
+// float (f32) properties — IEEE 754 binary32
+// ============================================================================
+
+pub const FLT_RADIX: i32        = 2;
+pub const FLT_MANT_DIG: i32     = 24;
+pub const FLT_DIG: i32          = 6;
+pub const FLT_MIN_EXP: i32      = -125;
+pub const FLT_MAX_EXP: i32      = 128;
+pub const FLT_MIN_10_EXP: i32   = -37;
+pub const FLT_MAX_10_EXP: i32   = 38;
+pub const FLT_EPSILON: f32      = 1.1920929e-7;
+pub const FLT_MIN: f32          = 1.1754944e-38;
+pub const FLT_MAX: f32          = 3.4028235e+38;
+pub const FLT_TRUE_MIN: f32     = 1.4012985e-45;  // Smallest subnormal
+pub const FLT_HAS_SUBNORM: i32  = 1;
+pub const FLT_ROUNDS: i32       = 1;  // Round to nearest
+pub const FLT_EVAL_METHOD: i32  = 0;  // Evaluate in own type
+pub const FLT_DECIMAL_DIG: i32  = 9;
+
+// ============================================================================
+// double (f64) properties — IEEE 754 binary64
+// ============================================================================
+
+pub const DBL_MANT_DIG: i32     = 53;
+pub const DBL_DIG: i32          = 15;
+pub const DBL_MIN_EXP: i32      = -1021;
+pub const DBL_MAX_EXP: i32      = 1024;
+pub const DBL_MIN_10_EXP: i32   = -307;
+pub const DBL_MAX_10_EXP: i32   = 308;
+pub const DBL_EPSILON: f64      = 2.2204460492503131e-16;
+pub const DBL_MIN: f64          = 2.2250738585072014e-308;
+pub const DBL_MAX: f64          = 1.7976931348623157e+308;
+pub const DBL_TRUE_MIN: f64     = 5.0e-324;  // Smallest subnormal
+pub const DBL_HAS_SUBNORM: i32  = 1;
+pub const DBL_DECIMAL_DIG: i32  = 17;
+
+// ============================================================================
+// long double (f64 on x86-64 with SSE) — same as double
+// ============================================================================
+
+pub const LDBL_MANT_DIG: i32    = 53;
+pub const LDBL_DIG: i32         = 15;
+pub const LDBL_MIN_EXP: i32     = -1021;
+pub const LDBL_MAX_EXP: i32     = 1024;
+pub const LDBL_MIN_10_EXP: i32  = -307;
+pub const LDBL_MAX_10_EXP: i32  = 308;
+pub const LDBL_EPSILON: f64     = 2.2204460492503131e-16;
+pub const LDBL_MIN: f64         = 2.2250738585072014e-308;
+pub const LDBL_MAX: f64         = 1.7976931348623157e+308;
+pub const LDBL_TRUE_MIN: f64    = 5.0e-324;
+pub const LDBL_HAS_SUBNORM: i32 = 1;
+pub const LDBL_DECIMAL_DIG: i32 = 17;
+
+// ============================================================================
+// Common
+// ============================================================================
+
+pub const DECIMAL_DIG: i32 = 17;

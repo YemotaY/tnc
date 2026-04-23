@@ -1,0 +1,140 @@
+// ============================================================================
+// tnC Example — Inline Assembly / Syscall Demo
+// ============================================================================
+// Shows raw syscall usage and inline assembly for systems programming.
+
+use std.os;
+
+// Direct write using inline assembly
+fn raw_write(fd: i32, buf: *u8, len: usize) -> i64 {
+    var ret: i64;
+    asm {
+        "mov rax, 1"       // SYS_WRITE
+        "mov rdi, {fd}"
+        "mov rsi, {buf}"
+        "mov rdx, {len}"
+        "syscall"
+        "mov {ret}, rax"
+        : ret
+        : fd, buf, len
+        : "rcx", "r11"
+    }
+    return ret;
+}
+
+// Get current time (clock_gettime)
+fn get_time_ns() -> u64 {
+    var ts: [2]u64;  // tv_sec, tv_nsec
+    asm {
+        "mov rax, 228"     // SYS_CLOCK_GETTIME
+        "xor rdi, rdi"     // CLOCK_REALTIME = 0
+        "lea rsi, {ts}"
+        "syscall"
+        : ts
+        :
+        : "rax", "rdi", "rsi", "rcx", "r11"
+    }
+    return ts[0] * 1000000000 + ts[1];
+}
+
+// CPUID instruction
+fn cpuid(leaf: u32) -> (u32, u32, u32, u32) {
+    var eax: u32;
+    var ebx: u32;
+    var ecx: u32;
+    var edx: u32;
+    asm {
+        "mov eax, {leaf}"
+        "cpuid"
+        "mov {eax}, eax"
+        "mov {ebx}, ebx"
+        "mov {ecx}, ecx"
+        "mov {edx}, edx"
+        : eax, ebx, ecx, edx
+        : leaf
+        : "eax", "ebx", "ecx", "edx"
+    }
+    return (eax, ebx, ecx, edx);
+}
+
+// RDTSC — Read timestamp counter
+fn rdtsc() -> u64 {
+    var lo: u32;
+    var hi: u32;
+    asm {
+        "rdtsc"
+        "mov {lo}, eax"
+        "mov {hi}, edx"
+        : lo, hi
+        :
+        : "eax", "edx"
+    }
+    return (@as(u64, hi) << 32) | @as(u64, lo);
+}
+
+@[export("main")]
+fn main() -> i32 {
+    // Direct write
+    let msg1 = "Direct syscall write!\n";
+    raw_write(1, msg1.ptr, msg1.len);
+
+    // Get CPU vendor string via CPUID
+    let (_, ebx, ecx, edx) = cpuid(0);
+    var vendor: [12]u8;
+    // CPUID returns vendor in ebx:edx:ecx order
+    vendor[0] = @as(u8, ebx & 0xFF);
+    vendor[1] = @as(u8, (ebx >> 8) & 0xFF);
+    vendor[2] = @as(u8, (ebx >> 16) & 0xFF);
+    vendor[3] = @as(u8, (ebx >> 24) & 0xFF);
+    vendor[4] = @as(u8, edx & 0xFF);
+    vendor[5] = @as(u8, (edx >> 8) & 0xFF);
+    vendor[6] = @as(u8, (edx >> 16) & 0xFF);
+    vendor[7] = @as(u8, (edx >> 24) & 0xFF);
+    vendor[8] = @as(u8, ecx & 0xFF);
+    vendor[9] = @as(u8, (ecx >> 8) & 0xFF);
+    vendor[10] = @as(u8, (ecx >> 16) & 0xFF);
+    vendor[11] = @as(u8, (ecx >> 24) & 0xFF);
+
+    raw_write(1, "CPU Vendor: ".ptr, 12);
+    raw_write(1, &vendor[0], 12);
+    raw_write(1, "\n".ptr, 1);
+
+    // Timestamp counter
+    let tsc1 = rdtsc();
+    // Do some work
+    var sum: u64 = 0;
+    for var i: u64 = 0; i < 1000000; i = i + 1 {
+        sum = sum + i;
+    }
+    let tsc2 = rdtsc();
+
+    raw_write(1, "TSC cycles for 1M iterations: ~", 31);
+    // Simple number to string
+    var buf: [20]u8;
+    var pos: u32 = 0;
+    var diff = tsc2 - tsc1;
+    if diff == 0 {
+        buf[0] = '0';
+        pos = 1;
+    } else {
+        while diff > 0 {
+            buf[pos] = @as(u8, (diff % 10) + '0');
+            diff = diff / 10;
+            pos = pos + 1;
+        }
+        // Reverse
+        var lo: u32 = 0;
+        var hi = pos - 1;
+        while lo < hi {
+            let tmp = buf[lo];
+            buf[lo] = buf[hi];
+            buf[hi] = tmp;
+            lo = lo + 1;
+            hi = hi - 1;
+        }
+    }
+    raw_write(1, &buf[0], @as(usize, pos));
+    raw_write(1, "\n".ptr, 1);
+
+    return 0;
+}

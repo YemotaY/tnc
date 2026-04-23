@@ -1,0 +1,105 @@
+// ============================================================================
+// tnC Standard Library — locale (<locale.h> equivalent)
+// ============================================================================
+// Minimal C locale support. Always returns "C" locale. No libc.
+
+mod std.locale;
+
+// ============================================================================
+// Constants
+// ============================================================================
+
+pub const LC_ALL: i32      = 0;
+pub const LC_COLLATE: i32  = 1;
+pub const LC_CTYPE: i32    = 2;
+pub const LC_MONETARY: i32 = 3;
+pub const LC_NUMERIC: i32  = 4;
+pub const LC_TIME: i32     = 5;
+pub const LC_MESSAGES: i32 = 6;
+
+// ============================================================================
+// lconv structure
+// ============================================================================
+
+pub struct lconv {
+    decimal_point: *u8,
+    thousands_sep: *u8,
+    grouping: *u8,
+    int_curr_symbol: *u8,
+    currency_symbol: *u8,
+    mon_decimal_point: *u8,
+    mon_thousands_sep: *u8,
+    mon_grouping: *u8,
+    positive_sign: *u8,
+    negative_sign: *u8,
+    int_frac_digits: i8,
+    frac_digits: i8,
+    p_cs_precedes: i8,
+    p_sep_by_space: i8,
+    n_cs_precedes: i8,
+    n_sep_by_space: i8,
+    p_sign_posn: i8,
+    n_sign_posn: i8,
+    int_p_cs_precedes: i8,
+    int_p_sep_by_space: i8,
+    int_n_cs_precedes: i8,
+    int_n_sep_by_space: i8,
+    int_p_sign_posn: i8,
+    int_n_sign_posn: i8,
+}
+
+// ============================================================================
+// Static locale data — always "C" locale
+// ============================================================================
+
+var c_lconv: lconv = lconv {
+    decimal_point: ".",
+    thousands_sep: "",
+    grouping: "",
+    int_curr_symbol: "",
+    currency_symbol: "",
+    mon_decimal_point: "",
+    mon_thousands_sep: "",
+    mon_grouping: "",
+    positive_sign: "",
+    negative_sign: "",
+    int_frac_digits: 127,   // CHAR_MAX = not available
+    frac_digits: 127,
+    p_cs_precedes: 127,
+    p_sep_by_space: 127,
+    n_cs_precedes: 127,
+    n_sep_by_space: 127,
+    p_sign_posn: 127,
+    n_sign_posn: 127,
+    int_p_cs_precedes: 127,
+    int_p_sep_by_space: 127,
+    int_n_cs_precedes: 127,
+    int_n_sep_by_space: 127,
+    int_p_sign_posn: 127,
+    int_n_sign_posn: 127,
+};
+
+var current_locale: *u8 = "C";
+
+// ============================================================================
+// Functions
+// ============================================================================
+
+pub fn setlocale(category: i32, locale: *u8) -> *u8 {
+    // We only support "C" and "" (which means "C")
+    if @as(usize, locale) == 0 {
+        // Query current locale
+        return current_locale;
+    }
+    // Accept "C", "POSIX", and ""
+    if locale[0] == 0 or (locale[0] == 'C' and locale[1] == 0) or
+       (locale[0] == 'P' and locale[1] == 'O' and locale[2] == 'S' and locale[3] == 'I' and locale[4] == 'X' and locale[5] == 0) {
+        return current_locale;
+    }
+    // Unsupported locale
+    return @as(*u8, 0);
+}
+
+pub fn localeconv() -> *lconv {
+    return &c_lconv;
+}

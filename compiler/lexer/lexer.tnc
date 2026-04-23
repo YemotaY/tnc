@@ -1,0 +1,626 @@
+// ============================================================================
+// tnC Compiler — Lexer
+// ============================================================================
+// Transforms tnC source code into a stream of tokens.
+
+mod compiler.lexer;
+
+use std.str;
+use std.mem;
+use std.io;
+
+// Token types
+pub enum TokenKind {
+    // Literals
+    IntLiteral,
+    FloatLiteral,
+    StringLiteral,
+    CharLiteral,
+    BoolLiteral,
+
+    // Identifiers
+    Identifier,
+
+    // Keywords
+    Fn, Let, Var, Const, If, Else, While, For, Loop,
+    Break, Continue, Return, Struct, Enum, Trait, Impl,
+    Mod, Use, Pub, Mut, Match, Defer, Unsafe, Extern,
+    Import, Export, Type, As, In, And, Or, Not, True, False,
+    Asm, Self_, Do, Yield, Union, Switch,
+
+    // Delimiters
+    LParen, RParen,         // ( )
+    LBrace, RBrace,         // { }
+    LBracket, RBracket,     // [ ]
+    Semicolon,              // ;
+    Colon,                  // :
+    ColonColon,             // ::
+    Comma,                  // ,
+    Dot,                    // .
+    DotDot,                 // ..
+    Arrow,                  // ->
+    FatArrow,               // =>
+    At,                     // @
+    Hash,                   // #
+    Question,               // ?
+
+    // Operators
+    Plus, Minus, Star, Slash, Percent,
+    Amp, Pipe, Caret, Tilde, Bang,
+    Eq, Ne, Lt, Gt, Le, Ge,
+    Shl, Shr,
+    Assign,                 // =
+    PlusAssign,             // +=
+    MinusAssign,            // -=
+    StarAssign,             // *=
+    SlashAssign,            // /=
+    PercentAssign,          // %=
+    AmpAssign,              // &=
+    PipeAssign,             // |=
+    CaretAssign,            // ^=
+    ShlAssign,              // <<=
+    ShrAssign,              // >>=
+
+    // Special
+    Eof,
+    Error,
+}
+
+pub struct SourceLocation {
+    file: []u8,
+    line: u32,
+    col: u32,
+    offset: u32,
+}
+
+pub struct Token {
+    kind: TokenKind,
+    loc: SourceLocation,
+    text: []u8,            // slice into source
+    int_value: i64,        // for integer literals
+    float_value: f64,      // for float literals
+}
+
+pub struct LexerError {
+    message: []u8,
+    loc: SourceLocation,
+}
+
+pub struct Lexer {
+    source: []u8,
+    filename: []u8,
+    pos: u32,
+    line: u32,
+    col: u32,
+    tokens: *mut Token,
+    token_count: u32,
+    token_capacity: u32,
+    errors: *mut LexerError,
+    error_count: u32,
+}
+
+impl Lexer {
+    pub fn new(source: []u8, filename: []u8) -> Lexer {
+        let initial_cap: u32 = 4096;
+        return Lexer {
+            source: source,
+            filename: filename,
+            pos: 0,
+            line: 1,
+            col: 1,
+            tokens: mem.alloc[Token](initial_cap),
+            token_count: 0,
+            token_capacity: initial_cap,
+            errors: mem.alloc[LexerError](64),
+            error_count: 0,
+        };
+    }
+
+    pub fn tokenize(mut self) -> []Token {
+        while self.pos < @as(u32, str.len(self.source)) {
+            self.skip_whitespace_and_comments();
+            if self.pos >= @as(u32, str.len(self.source)) {
+                break;
+            }
+
+            let ch = self.current();
+
+            if is_alpha(ch) or ch == '_' {
+                self.lex_identifier();
+            } else if is_digit(ch) {
+                self.lex_number();
+            } else if ch == '"' {
+                self.lex_string();
+            } else if ch == '\'' {
+                self.lex_char();
+            } else {
+                self.lex_punctuation();
+            }
+        }
+
+        // Emit EOF
+        self.emit_token(TokenKind.Eof, self.pos, 0);
+
+        return self.tokens[0..self.token_count];
+    }
+
+    fn current(self) -> u8 {
+        if self.pos >= @as(u32, str.len(self.source)) {
+            return 0;
+        }
+        return self.source[self.pos];
+    }
+
+    fn peek(self) -> u8 {
+        let next = self.pos + 1;
+        if next >= @as(u32, str.len(self.source)) {
+            return 0;
+        }
+        return self.source[next];
+    }
+
+    fn advance(mut self) -> u8 {
+        let ch = self.current();
+        self.pos = self.pos + 1;
+        if ch == '\n' {
+            self.line = self.line + 1;
+            self.col = 1;
+        } else {
+            self.col = self.col + 1;
+        }
+        return ch;
+    }
+
+    fn skip_whitespace_and_comments(mut self) {
+        loop {
+            // Skip whitespace
+            while self.pos < @as(u32, str.len(self.source)) and is_whitespace(self.current()) {
+                self.advance();
+            }
+
+            // Skip line comments
+            if self.current() == '/' and self.peek() == '/' {
+                while self.pos < @as(u32, str.len(self.source)) and self.current() != '\n' {
+                    self.advance();
+                }
+                continue;
+            }
+
+            // Skip block comments
+            if self.current() == '/' and self.peek() == '*' {
+                self.advance(); // skip /
+                self.advance(); // skip *
+                var depth: i32 = 1;
+                while depth > 0 and self.pos < @as(u32, str.len(self.source)) {
+                    if self.current() == '/' and self.peek() == '*' {
+                        depth = depth + 1;
+                        self.advance();
+                    } else if self.current() == '*' and self.peek() == '/' {
+                        depth = depth - 1;
+                        self.advance();
+                    }
+                    self.advance();
+                }
+                continue;
+            }
+
+            break;
+        }
+    }
+
+    fn lex_identifier(mut self) {
+        let start = self.pos;
+        while self.pos < @as(u32, str.len(self.source)) and
+              (is_alnum(self.current()) or self.current() == '_') {
+            self.advance();
+        }
+
+        let text = self.source[start..self.pos];
+        let kind = keyword_lookup(text);
+        self.emit_token(kind, start, self.pos - start);
+    }
+
+    fn lex_number(mut self) {
+        let start = self.pos;
+        var is_float: bool = false;
+
+        // Check for hex, binary, octal
+        if self.current() == '0' and self.pos + 1 < @as(u32, str.len(self.source)) {
+            let next = self.peek();
+            if next == 'x' or next == 'X' {
+                self.advance(); // '0'
+                self.advance(); // 'x'
+                while is_hex_digit(self.current()) or self.current() == '_' {
+                    self.advance();
+                }
+                self.emit_token(TokenKind.IntLiteral, start, self.pos - start);
+                return;
+            }
+            if next == 'b' or next == 'B' {
+                self.advance();
+                self.advance();
+                while self.current() == '0' or self.current() == '1' or self.current() == '_' {
+                    self.advance();
+                }
+                self.emit_token(TokenKind.IntLiteral, start, self.pos - start);
+                return;
+            }
+            if next == 'o' or next == 'O' {
+                self.advance();
+                self.advance();
+                while (self.current() >= '0' and self.current() <= '7') or self.current() == '_' {
+                    self.advance();
+                }
+                self.emit_token(TokenKind.IntLiteral, start, self.pos - start);
+                return;
+            }
+        }
+
+        // Decimal
+        while is_digit(self.current()) or self.current() == '_' {
+            self.advance();
+        }
+
+        // Float?
+        if self.current() == '.' and is_digit(self.peek()) {
+            is_float = true;
+            self.advance(); // '.'
+            while is_digit(self.current()) or self.current() == '_' {
+                self.advance();
+            }
+        }
+
+        // Exponent?
+        if self.current() == 'e' or self.current() == 'E' {
+            is_float = true;
+            self.advance();
+            if self.current() == '+' or self.current() == '-' {
+                self.advance();
+            }
+            while is_digit(self.current()) {
+                self.advance();
+            }
+        }
+
+        // Type suffix: f32, f64, i32, u64, etc.
+        // (simplified — just check for 'f' suffix)
+        if self.current() == 'f' {
+            is_float = true;
+            self.advance();
+            while is_digit(self.current()) { self.advance(); }
+        }
+
+        if is_float {
+            self.emit_token(TokenKind.FloatLiteral, start, self.pos - start);
+        } else {
+            self.emit_token(TokenKind.IntLiteral, start, self.pos - start);
+        }
+    }
+
+    fn lex_string(mut self) {
+        let start = self.pos;
+        self.advance(); // skip opening quote
+
+        while self.pos < @as(u32, str.len(self.source)) and self.current() != '"' {
+            if self.current() == '\\' {
+                self.advance(); // skip escape char
+            }
+            self.advance();
+        }
+
+        if self.current() == '"' {
+            self.advance(); // skip closing quote
+        } else {
+            self.add_error("unterminated string literal", start);
+        }
+
+        self.emit_token(TokenKind.StringLiteral, start, self.pos - start);
+    }
+
+    fn lex_char(mut self) {
+        let start = self.pos;
+        self.advance(); // skip opening quote
+
+        if self.current() == '\\' {
+            self.advance(); // escape
+        }
+        self.advance(); // char
+
+        if self.current() == '\'' {
+            self.advance();
+        } else {
+            self.add_error("unterminated character literal", start);
+        }
+
+        self.emit_token(TokenKind.CharLiteral, start, self.pos - start);
+    }
+
+    fn lex_punctuation(mut self) {
+        let start = self.pos;
+        let ch = self.advance();
+
+        match ch {
+            '(' => self.emit_token(TokenKind.LParen, start, 1),
+            ')' => self.emit_token(TokenKind.RParen, start, 1),
+            '{' => self.emit_token(TokenKind.LBrace, start, 1),
+            '}' => self.emit_token(TokenKind.RBrace, start, 1),
+            '[' => self.emit_token(TokenKind.LBracket, start, 1),
+            ']' => self.emit_token(TokenKind.RBracket, start, 1),
+            ';' => self.emit_token(TokenKind.Semicolon, start, 1),
+            ',' => self.emit_token(TokenKind.Comma, start, 1),
+            '~' => self.emit_token(TokenKind.Tilde, start, 1),
+            '@' => self.emit_token(TokenKind.At, start, 1),
+            '#' => self.emit_token(TokenKind.Hash, start, 1),
+            '?' => self.emit_token(TokenKind.Question, start, 1),
+
+            ':' => {
+                if self.current() == ':' {
+                    self.advance();
+                    self.emit_token(TokenKind.ColonColon, start, 2);
+                } else {
+                    self.emit_token(TokenKind.Colon, start, 1);
+                }
+            },
+
+            '.' => {
+                if self.current() == '.' {
+                    self.advance();
+                    self.emit_token(TokenKind.DotDot, start, 2);
+                } else {
+                    self.emit_token(TokenKind.Dot, start, 1);
+                }
+            },
+
+            '+' => {
+                if self.current() == '=' {
+                    self.advance();
+                    self.emit_token(TokenKind.PlusAssign, start, 2);
+                } else {
+                    self.emit_token(TokenKind.Plus, start, 1);
+                }
+            },
+
+            '-' => {
+                if self.current() == '>' {
+                    self.advance();
+                    self.emit_token(TokenKind.Arrow, start, 2);
+                } else if self.current() == '=' {
+                    self.advance();
+                    self.emit_token(TokenKind.MinusAssign, start, 2);
+                } else {
+                    self.emit_token(TokenKind.Minus, start, 1);
+                }
+            },
+
+            '*' => {
+                if self.current() == '=' {
+                    self.advance();
+                    self.emit_token(TokenKind.StarAssign, start, 2);
+                } else {
+                    self.emit_token(TokenKind.Star, start, 1);
+                }
+            },
+
+            '/' => {
+                if self.current() == '=' {
+                    self.advance();
+                    self.emit_token(TokenKind.SlashAssign, start, 2);
+                } else {
+                    self.emit_token(TokenKind.Slash, start, 1);
+                }
+            },
+
+            '%' => {
+                if self.current() == '=' {
+                    self.advance();
+                    self.emit_token(TokenKind.PercentAssign, start, 2);
+                } else {
+                    self.emit_token(TokenKind.Percent, start, 1);
+                }
+            },
+
+            '&' => {
+                if self.current() == '=' {
+                    self.advance();
+                    self.emit_token(TokenKind.AmpAssign, start, 2);
+                } else {
+                    self.emit_token(TokenKind.Amp, start, 1);
+                }
+            },
+
+            '|' => {
+                if self.current() == '=' {
+                    self.advance();
+                    self.emit_token(TokenKind.PipeAssign, start, 2);
+                } else {
+                    self.emit_token(TokenKind.Pipe, start, 1);
+                }
+            },
+
+            '^' => {
+                if self.current() == '=' {
+                    self.advance();
+                    self.emit_token(TokenKind.CaretAssign, start, 2);
+                } else {
+                    self.emit_token(TokenKind.Caret, start, 1);
+                }
+            },
+
+            '!' => {
+                if self.current() == '=' {
+                    self.advance();
+                    self.emit_token(TokenKind.Ne, start, 2);
+                } else {
+                    self.emit_token(TokenKind.Bang, start, 1);
+                }
+            },
+
+            '=' => {
+                if self.current() == '=' {
+                    self.advance();
+                    self.emit_token(TokenKind.Eq, start, 2);
+                } else if self.current() == '>' {
+                    self.advance();
+                    self.emit_token(TokenKind.FatArrow, start, 2);
+                } else {
+                    self.emit_token(TokenKind.Assign, start, 1);
+                }
+            },
+
+            '<' => {
+                if self.current() == '=' {
+                    self.advance();
+                    self.emit_token(TokenKind.Le, start, 2);
+                } else if self.current() == '<' {
+                    self.advance();
+                    if self.current() == '=' {
+                        self.advance();
+                        self.emit_token(TokenKind.ShlAssign, start, 3);
+                    } else {
+                        self.emit_token(TokenKind.Shl, start, 2);
+                    }
+                } else {
+                    self.emit_token(TokenKind.Lt, start, 1);
+                }
+            },
+
+            '>' => {
+                if self.current() == '=' {
+                    self.advance();
+                    self.emit_token(TokenKind.Ge, start, 2);
+                } else if self.current() == '>' {
+                    self.advance();
+                    if self.current() == '=' {
+                        self.advance();
+                        self.emit_token(TokenKind.ShrAssign, start, 3);
+                    } else {
+                        self.emit_token(TokenKind.Shr, start, 2);
+                    }
+                } else {
+                    self.emit_token(TokenKind.Gt, start, 1);
+                }
+            },
+
+            _ => {
+                self.add_error("unexpected character", start);
+            },
+        }
+    }
+
+    fn emit_token(mut self, kind: TokenKind, start: u32, len: u32) {
+        // Grow token buffer if needed
+        if self.token_count >= self.token_capacity {
+            let new_cap = self.token_capacity * 2;
+            self.tokens = mem.realloc[Token](self.tokens, new_cap);
+            self.token_capacity = new_cap;
+        }
+
+        self.tokens[self.token_count] = Token {
+            kind: kind,
+            loc: SourceLocation {
+                file: self.filename,
+                line: self.line,
+                col: self.col,
+                offset: start,
+            },
+            text: self.source[start..start + len],
+            int_value: 0,
+            float_value: 0.0,
+        };
+        self.token_count = self.token_count + 1;
+    }
+
+    fn add_error(mut self, msg: []u8, offset: u32) {
+        if self.error_count < 64 {
+            self.errors[self.error_count] = LexerError {
+                message: msg,
+                loc: SourceLocation {
+                    file: self.filename,
+                    line: self.line,
+                    col: self.col,
+                    offset: offset,
+                },
+            };
+            self.error_count = self.error_count + 1;
+        }
+    }
+
+    pub fn has_errors(self) -> bool {
+        return self.error_count > 0;
+    }
+
+    pub fn print_errors(self) {
+        for var i: u32 = 0; i < self.error_count; i = i + 1 {
+            let err = self.errors[i];
+            io.eprintln(err.loc.file, ":", err.loc.line, ":", err.loc.col,
+                        ": error: ", err.message);
+        }
+    }
+}
+
+// ---- Helper functions ----
+
+fn is_whitespace(ch: u8) -> bool {
+    return ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r';
+}
+
+fn is_alpha(ch: u8) -> bool {
+    return (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or ch == '_';
+}
+
+fn is_digit(ch: u8) -> bool {
+    return ch >= '0' and ch <= '9';
+}
+
+fn is_hex_digit(ch: u8) -> bool {
+    return is_digit(ch) or (ch >= 'a' and ch <= 'f') or (ch >= 'A' and ch <= 'F');
+}
+
+fn is_alnum(ch: u8) -> bool {
+    return is_alpha(ch) or is_digit(ch);
+}
+
+fn keyword_lookup(text: []u8) -> TokenKind {
+    // Sorted by length for efficiency
+    if str.eq(text, "fn")       { return TokenKind.Fn; }
+    if str.eq(text, "if")       { return TokenKind.If; }
+    if str.eq(text, "as")       { return TokenKind.As; }
+    if str.eq(text, "in")       { return TokenKind.In; }
+    if str.eq(text, "do")       { return TokenKind.Do; }
+    if str.eq(text, "or")       { return TokenKind.Or; }
+    if str.eq(text, "let")      { return TokenKind.Let; }
+    if str.eq(text, "var")      { return TokenKind.Var; }
+    if str.eq(text, "mod")      { return TokenKind.Mod; }
+    if str.eq(text, "use")      { return TokenKind.Use; }
+    if str.eq(text, "pub")      { return TokenKind.Pub; }
+    if str.eq(text, "mut")      { return TokenKind.Mut; }
+    if str.eq(text, "and")      { return TokenKind.And; }
+    if str.eq(text, "not")      { return TokenKind.Not; }
+    if str.eq(text, "asm")      { return TokenKind.Asm; }
+    if str.eq(text, "for")      { return TokenKind.For; }
+    if str.eq(text, "else")     { return TokenKind.Else; }
+    if str.eq(text, "true")     { return TokenKind.True; }
+    if str.eq(text, "false")    { return TokenKind.False; }
+    if str.eq(text, "loop")     { return TokenKind.Loop; }
+    if str.eq(text, "enum")     { return TokenKind.Enum; }
+    if str.eq(text, "type")     { return TokenKind.Type; }
+    if str.eq(text, "self")     { return TokenKind.Self_; }
+    if str.eq(text, "const")    { return TokenKind.Const; }
+    if str.eq(text, "while")    { return TokenKind.While; }
+    if str.eq(text, "break")    { return TokenKind.Break; }
+    if str.eq(text, "match")    { return TokenKind.Match; }
+    if str.eq(text, "defer")    { return TokenKind.Defer; }
+    if str.eq(text, "yield")    { return TokenKind.Yield; }
+    if str.eq(text, "union")    { return TokenKind.Union; }
+    if str.eq(text, "trait")    { return TokenKind.Trait; }
+    if str.eq(text, "return")   { return TokenKind.Return; }
+    if str.eq(text, "struct")   { return TokenKind.Struct; }
+    if str.eq(text, "unsafe")   { return TokenKind.Unsafe; }
+    if str.eq(text, "extern")   { return TokenKind.Extern; }
+    if str.eq(text, "import")   { return TokenKind.Import; }
+    if str.eq(text, "export")   { return TokenKind.Export; }
+    if str.eq(text, "switch")   { return TokenKind.Switch; }
+    if str.eq(text, "impl")     { return TokenKind.Impl; }
+    if str.eq(text, "continue") { return TokenKind.Continue; }
+    return TokenKind.Identifier;
+}

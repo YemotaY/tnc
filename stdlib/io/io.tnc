@@ -1,0 +1,331 @@
+// ============================================================================
+// tnC Standard Library — I/O
+// ============================================================================
+// File I/O, buffered I/O, and console I/O. No libc.
+
+mod std.io;
+
+use std.os;
+use std.mem;
+use std.str;
+
+const BUF_SIZE: usize = 4096;
+
+// ---- Buffered Writer ----
+
+pub struct Writer {
+    fd: i32,
+    buf: [BUF_SIZE]u8,
+    pos: usize,
+}
+
+impl Writer {
+    pub fn new(fd: i32) -> Writer {
+        return Writer {
+            fd: fd,
+            buf: [0; BUF_SIZE],
+            pos: 0,
+        };
+    }
+
+    pub fn write_byte(mut self, b: u8) {
+        if self.pos >= BUF_SIZE {
+            self.flush();
+        }
+        self.buf[self.pos] = b;
+        self.pos = self.pos + 1;
+    }
+
+    pub fn write_bytes(mut self, data: []u8) {
+        for var i: usize = 0; i < data.len; i = i + 1 {
+            self.write_byte(data[i]);
+        }
+    }
+
+    pub fn write_str(mut self, s: []u8) {
+        self.write_bytes(s);
+    }
+
+    pub fn write_line(mut self, s: []u8) {
+        self.write_str(s);
+        self.write_byte('\n');
+    }
+
+    pub fn write_u64(mut self, val: u64) {
+        if val == 0 {
+            self.write_byte('0');
+            return;
+        }
+        var buf: [20]u8;
+        var pos: u32 = 0;
+        var v = val;
+        while v > 0 {
+            buf[pos] = @as(u8, (v % 10) + '0');
+            v = v / 10;
+            pos = pos + 1;
+        }
+        // Reverse
+        while pos > 0 {
+            pos = pos - 1;
+            self.write_byte(buf[pos]);
+        }
+    }
+
+    pub fn write_i64(mut self, val: i64) {
+        if val < 0 {
+            self.write_byte('-');
+            self.write_u64(@as(u64, -val));
+        } else {
+            self.write_u64(@as(u64, val));
+        }
+    }
+
+    pub fn write_hex(mut self, val: u64) {
+        self.write_str("0x");
+        if val == 0 {
+            self.write_byte('0');
+            return;
+        }
+        var buf: [16]u8;
+        var pos: u32 = 0;
+        var v = val;
+        while v > 0 {
+            let nibble = @as(u8, v & 0xF);
+            buf[pos] = if nibble < 10 { nibble + '0' } else { nibble - 10 + 'a' };
+            v = v >> 4;
+            pos = pos + 1;
+        }
+        while pos > 0 {
+            pos = pos - 1;
+            self.write_byte(buf[pos]);
+        }
+    }
+
+    pub fn flush(mut self) {
+        if self.pos > 0 {
+            os.write(self.fd, &self.buf[0], self.pos);
+            self.pos = 0;
+        }
+    }
+
+    // Write an i64 followed by a newline
+    pub fn write_i64_line(mut self, val: i64) {
+        self.write_i64(val);
+        self.write_byte('\n');
+    }
+
+    // Write a fixed-point number: integer part and fractional part with `decimals` digits
+    // e.g., write_fixed(12345, 1000, 3) writes "12.345"
+    // frac_divisor is e.g., 1000 for 3 decimal places, 10000 for 4
+    pub fn write_fixed(mut self, whole: i64, frac: i64, frac_divisor: i64) {
+        self.write_i64(whole);
+        self.write_byte('.');
+
+        // Pad fractional part with leading zeros
+        var f = if frac < 0 { -frac } else { frac };
+        var div = frac_divisor / 10;
+        while div > 0 {
+            self.write_byte(@as(u8, (f / div) % 10 + '0'));
+            div = div / 10;
+        }
+    }
+}
+
+// ---- Buffered Reader ----
+
+pub struct Reader {
+    fd: i32,
+    buf: [BUF_SIZE]u8,
+    pos: usize,
+    len: usize,
+    eof: bool,
+}
+
+impl Reader {
+    pub fn new(fd: i32) -> Reader {
+        return Reader {
+            fd: fd,
+            buf: [0; BUF_SIZE],
+            pos: 0,
+            len: 0,
+            eof: false,
+        };
+    }
+
+    pub fn read_byte(mut self) -> i32 {
+        if self.pos >= self.len {
+            self.fill_buf();
+            if self.eof { return -1; }
+        }
+        let b = self.buf[self.pos];
+        self.pos = self.pos + 1;
+        return @as(i32, b);
+    }
+
+    pub fn read_line(mut self, out: *mut u8, max_len: usize) -> usize {
+        var count: usize = 0;
+        while count < max_len - 1 {
+            let c = self.read_byte();
+            if c < 0 { break; }
+            if c == '\n' { break; }
+            out[count] = @as(u8, c);
+            count = count + 1;
+        }
+        out[count] = 0;
+        return count;
+    }
+
+    pub fn read_all(mut self) -> []u8 {
+        var buf = mem.alloc[u8](4096);
+        var capacity: usize = 4096;
+        var total: usize = 0;
+
+        loop {
+            let c = self.read_byte();
+            if c < 0 { break; }
+            if total >= capacity {
+                capacity = capacity * 2;
+                buf = mem.realloc(@as(*mut u8, buf), total, capacity);
+            }
+            buf[total] = @as(u8, c);
+            total = total + 1;
+        }
+        return buf[0..total];
+    }
+
+    fn fill_buf(mut self) {
+        let n = os.read(self.fd, &mut self.buf[0], BUF_SIZE);
+        if n <= 0 {
+            self.eof = true;
+            self.len = 0;
+        } else {
+            self.len = @as(usize, n);
+        }
+        self.pos = 0;
+    }
+
+    pub fn is_eof(self) -> bool {
+        return self.eof;
+    }
+}
+
+// ---- File operations ----
+
+pub struct File {
+    fd: i32,
+}
+
+impl File {
+    pub fn open(path: []u8, flags: u32) -> Result[File, i32] {
+        var path_buf: [4096]u8;
+        mem.copy(&mut path_buf[0], path.ptr, path.len);
+        path_buf[path.len] = 0;
+
+        let fd = os.open(&path_buf[0], flags, 0o644);
+        if fd < 0 {
+            return Result.Err(fd);
+        }
+        return Result.Ok(File { fd: fd });
+    }
+
+    pub fn create(path: []u8) -> Result[File, i32] {
+        return File.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC);
+    }
+
+    pub fn read(self, buf: *mut u8, count: usize) -> i64 {
+        return os.read(self.fd, buf, count);
+    }
+
+    pub fn write(self, data: []u8) -> i64 {
+        return os.write(self.fd, data.ptr, data.len);
+    }
+
+    pub fn close(self) {
+        os.close(self.fd);
+    }
+
+    pub fn reader(self) -> Reader {
+        return Reader.new(self.fd);
+    }
+
+    pub fn writer(self) -> Writer {
+        return Writer.new(self.fd);
+    }
+}
+
+// ---- Convenience I/O functions ----
+
+pub fn print(s: []u8) {
+    os.write(os.STDOUT, s.ptr, s.len);
+}
+
+pub fn println(s: []u8) {
+    print(s);
+    os.write(os.STDOUT, "\n".ptr, 1);
+}
+
+pub fn eprint(s: []u8) {
+    os.write(os.STDERR, s.ptr, s.len);
+}
+
+pub fn eprintln(s: []u8) {
+    eprint(s);
+    os.write(os.STDERR, "\n".ptr, 1);
+}
+
+pub fn read_file(path: []u8) -> Result[[]u8, i32] {
+    let file = File.open(path, os.O_RDONLY)?;
+    defer file.close();
+
+    let reader = file.reader();
+    let content = reader.read_all();
+    return Result.Ok(content);
+}
+
+pub fn write_file(path: []u8, data: []u8) -> Result[void, i32] {
+    let file = File.create(path)?;
+    defer file.close();
+
+    let written = file.write(data);
+    if written < 0 {
+        return Result.Err(@as(i32, written));
+    }
+    return Result.Ok(void);
+}
+
+// ---- Formatted print (simplified) ----
+
+pub fn printf(fmt: []u8, args: ...) {
+    var w = Writer.new(os.STDOUT);
+    var i: usize = 0;
+    var arg_idx: usize = 0;
+
+    while i < fmt.len {
+        if fmt[i] == '{' and i + 1 < fmt.len and fmt[i + 1] == '}' {
+            // Replace {} with next argument (simplified — real impl uses traits)
+            // For now just skip the placeholder
+            i = i + 2;
+            arg_idx = arg_idx + 1;
+        } else if fmt[i] == '\\' and i + 1 < fmt.len {
+            match fmt[i + 1] {
+                'n' => w.write_byte('\n'),
+                't' => w.write_byte('\t'),
+                '\\' => w.write_byte('\\'),
+                _ => {
+                    w.write_byte('\\');
+                    w.write_byte(fmt[i + 1]);
+                },
+            }
+            i = i + 2;
+        } else {
+            w.write_byte(fmt[i]);
+            i = i + 1;
+        }
+    }
+    w.flush();
+}
+
+// Standard streams as globals
+pub var stdin: Reader = Reader.new(os.STDIN);
+pub var stdout: Writer = Writer.new(os.STDOUT);
+pub var stderr: Writer = Writer.new(os.STDERR);

@@ -1,0 +1,201 @@
+// ============================================================================
+// tnC Multi-Threaded Prime Finder
+// ============================================================================
+// Equivalent to needsToBeRunneable.nc — a multi-threaded prime sieve.
+//
+// Uses:
+//   - std.thread: spawn/join threads via clone()/futex()
+//   - std.thread.Mutex: futex-based mutual exclusion
+//   - std.math.isqrt: integer square root for prime test
+//   - std.io: buffered file I/O, console output
+//   - std.os: clock_gettime for timing
+//   - std.mem: realloc for dynamic prime storage
+//   - std.str: cstr_to_i64 for argv parsing
+//
+// No libc. No pthreads. No C. Pure tnC → raw Linux syscalls → CPU.
+//
+// Usage: ./prime_sieve <max_number>
+// Output: Finds all primes up to max_number, writes them to primes.txt,
+//         prints count and execution time.
+// ============================================================================
+
+mod prime_sieve;
+
+use std.os;
+use std.io;
+use std.mem;
+use std.str;
+use std.math;
+use std.thread;
+
+const MAX_THREADS: i32 = 8;
+
+// ---- Shared global state ----
+// These are the shared state protected by the mutex.
+
+struct SharedState {
+    primes: *mut i64,
+    prime_count: i64,
+    capacity: i64,
+    mutex: thread.Mutex,
+}
+
+var shared: SharedState;
+
+// ---- Prime check ----
+
+fn is_prime(n: i64) -> bool {
+    if n < 2 { return false; }
+    if n == 2 { return true; }
+    if n % 2 == 0 { return false; }
+
+    let limit = @as(i64, math.isqrt(@as(u64, n)));
+    var i: i64 = 3;
+    while i <= limit {
+        if n % i == 0 {
+            return false;
+        }
+        i = i + 2;
+    }
+    return true;
+}
+
+// ---- Thread work: find primes in a range ----
+
+struct Range {
+    start: i64,
+    end: i64,
+}
+
+fn find_primes(arg: *mut u8) -> *mut u8 {
+    let range = @as(*Range, arg);
+    let start = range.start;
+    let end = range.end;
+
+    var i = start;
+    while i <= end {
+        if is_prime(i) {
+            shared.mutex.lock();
+
+            // Grow array if needed
+            if shared.prime_count >= shared.capacity {
+                let old_cap = shared.capacity;
+                let new_cap = if old_cap == 0 { 1024 } else { old_cap * 2 };
+                let old_size = @as(usize, old_cap * 8);
+                let new_size = @as(usize, new_cap * 8);
+                shared.primes = @as(*mut i64,
+                    mem.realloc(@as(*mut u8, shared.primes), old_size, new_size));
+                shared.capacity = new_cap;
+            }
+
+            shared.primes[shared.prime_count] = i;
+            shared.prime_count = shared.prime_count + 1;
+
+            shared.mutex.unlock();
+        }
+        i = i + 1;
+    }
+
+    // Free the range (allocated by main)
+    mem.free(@as(*mut u8, range));
+    return @as(*mut u8, 0);
+}
+
+// ---- Main ----
+
+@[export("main")]
+pub fn main(argc: i32, argv: **u8) -> i32 {
+    if argc != 2 {
+        io.print("Usage: ");
+        // argv[0] is program name
+        let prog = str.from_cstr(argv[0]);
+        io.print(prog);
+        io.println(" <max_number>");
+        return 1;
+    }
+
+    let max = str.cstr_to_i64(argv[1]);
+    if max <= 0 {
+        io.eprintln("Error: max_number must be a positive integer");
+        return 1;
+    }
+
+    // Initialize shared state
+    shared.primes = @as(*mut i64, 0);
+    shared.prime_count = 0;
+    shared.capacity = 0;
+    shared.mutex = thread.Mutex.new();
+
+    // Calculate work distribution
+    let chunk = max / @as(i64, MAX_THREADS);
+
+    // Start timing
+    var start_time: os.Timespec;
+    os.clock_gettime(os.CLOCK_MONOTONIC, &mut start_time);
+
+    // Spawn threads
+    var threads: [8]thread.Thread;
+    for var i: i32 = 0; i < MAX_THREADS; i = i + 1 {
+        let range = @as(*mut Range, mem.alloc_raw(16));
+        range.start = @as(i64, i) * chunk + 1;
+        if i == MAX_THREADS - 1 {
+            range.end = max;
+        } else {
+            range.end = (@as(i64, i) + 1) * chunk;
+        }
+
+        threads[i] = thread.spawn(find_primes, @as(*mut u8, range));
+        if threads[i].tid < 0 {
+            io.eprintln("Error: Thread creation failed");
+            return 1;
+        }
+    }
+
+    // Join all threads
+    for var i: i32 = 0; i < MAX_THREADS; i = i + 1 {
+        thread.join(&mut threads[i]);
+    }
+
+    // End timing
+    var end_time: os.Timespec;
+    os.clock_gettime(os.CLOCK_MONOTONIC, &mut end_time);
+
+    // Write primes to file
+    var file = io.File.create("primes.txt\0".ptr, 0o644);
+    if file.fd < 0 {
+        io.eprintln("Error: Cannot open primes.txt");
+        return 1;
+    }
+    var fw = file.writer();
+    for var i: i64 = 0; i < shared.prime_count; i = i + 1 {
+        fw.write_i64(shared.primes[i]);
+        fw.write_byte('\n');
+    }
+    fw.flush();
+    file.close();
+
+    // Calculate elapsed time in milliseconds
+    let elapsed_ns = os.timespec_to_ns(&end_time) - os.timespec_to_ns(&start_time);
+    let elapsed_sec = elapsed_ns / 1000000000;
+    let elapsed_frac = (elapsed_ns % 1000000000) / 100000;  // 4 decimal places
+
+    // Print results
+    var out = io.Writer.new(os.STDOUT);
+    out.write_str("Found ");
+    out.write_i64(shared.prime_count);
+    out.write_str(" prime numbers up to ");
+    out.write_i64(max);
+    out.write_byte('\n');
+    out.write_str("Execution time: ");
+    out.write_fixed(elapsed_sec, elapsed_frac, 10000);
+    out.write_str(" seconds\n");
+    out.flush();
+
+    // Cleanup
+    if shared.primes != @as(*mut i64, 0) {
+        mem.free(@as(*mut u8, shared.primes));
+    }
+    shared.mutex.destroy();
+
+    return 0;
+}

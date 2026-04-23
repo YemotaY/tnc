@@ -1,0 +1,35 @@
+// ============================================================================
+// tnC Standard Library — stddef (<stddef.h> equivalent)
+// ============================================================================
+// Common type definitions. No libc.
+// In tnC, most of these are built-in. This provides C-compatible names.
+
+mod std.stddef;
+
+// ============================================================================
+// Types
+// ============================================================================
+
+pub type size_t    = u64;
+pub type ssize_t   = i64;
+pub type ptrdiff_t = i64;
+pub type wchar_t   = u32;
+pub type max_align_t = f64;  // Largest alignment type
+
+// ============================================================================
+// NULL
+// ============================================================================
+
+pub const NULL: usize = 0;
+
+// ============================================================================
+// offsetof — implemented as a function
+// Returns the byte offset of a field within a struct.
+// Usage: offsetof(MyStruct, field_name)
+// Note: In C this is a macro. In tnC this is computed at the call site
+// using pointer arithmetic. For general use:
+// ============================================================================
+
+pub fn offsetof_ptr(base: *u8, field: *u8) -> usize {
+    return @as(usize, field) - @as(usize, base);
+}

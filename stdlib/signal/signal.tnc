@@ -1,0 +1,188 @@
+// ============================================================================
+// tnC Standard Library — signal (<signal.h> equivalent)
+// ============================================================================
+// Signal handling via Linux rt_sigaction syscall. No libc.
+
+mod std.signal;
+
+import std.os;
+
+// ============================================================================
+// Signal numbers (Linux x86-64)
+// ============================================================================
+
+pub const SIGHUP: i32     = 1;
+pub const SIGINT: i32     = 2;
+pub const SIGQUIT: i32    = 3;
+pub const SIGILL: i32     = 4;
+pub const SIGTRAP: i32    = 5;
+pub const SIGABRT: i32    = 6;
+pub const SIGBUS: i32     = 7;
+pub const SIGFPE: i32     = 8;
+pub const SIGKILL: i32    = 9;
+pub const SIGUSR1: i32    = 10;
+pub const SIGSEGV: i32    = 11;
+pub const SIGUSR2: i32    = 12;
+pub const SIGPIPE: i32    = 13;
+pub const SIGALRM: i32    = 14;
+pub const SIGTERM: i32    = 15;
+pub const SIGSTKFLT: i32  = 16;
+pub const SIGCHLD: i32    = 17;
+pub const SIGCONT: i32    = 18;
+pub const SIGSTOP: i32    = 19;
+pub const SIGTSTP: i32    = 20;
+pub const SIGTTIN: i32    = 21;
+pub const SIGTTOU: i32    = 22;
+pub const SIGURG: i32     = 23;
+pub const SIGXCPU: i32    = 24;
+pub const SIGXFSZ: i32    = 25;
+pub const SIGVTALRM: i32  = 26;
+pub const SIGPROF: i32    = 27;
+pub const SIGWINCH: i32   = 28;
+pub const SIGIO: i32      = 29;
+pub const SIGPWR: i32     = 30;
+pub const SIGSYS: i32     = 31;
+pub const NSIG: i32       = 64;
+
+// Special handler values
+pub const SIG_DFL: usize = 0;
+pub const SIG_IGN: usize = 1;
+pub const SIG_ERR: usize = @as(usize, -1);
+
+// SA flags
+pub const SA_NOCLDSTOP: u64  = 0x00000001;
+pub const SA_NOCLDWAIT: u64  = 0x00000002;
+pub const SA_SIGINFO: u64    = 0x00000004;
+pub const SA_RESTORER: u64   = 0x04000000;
+pub const SA_RESTART: u64    = 0x10000000;
+pub const SA_NODEFER: u64    = 0x40000000;
+pub const SA_RESETHAND: u64  = 0x80000000;
+
+// Syscall numbers
+const SYS_RT_SIGACTION: i64  = 13;
+const SYS_RT_SIGPROCMASK: i64 = 14;
+const SYS_KILL: i64          = 62;
+const SYS_TGKILL: i64       = 234;
+
+// ============================================================================
+// Signal set (128 bytes for Linux kernel sigset_t = 1024 bits)
+// ============================================================================
+
+pub struct sigset_t {
+    bits: [16]u64,
+}
+
+pub fn sigemptyset(set: *mut sigset_t) -> i32 {
+    for var i: usize = 0; i < 16; i = i + 1 { set.bits[i] = 0; }
+    return 0;
+}
+
+pub fn sigfillset(set: *mut sigset_t) -> i32 {
+    for var i: usize = 0; i < 16; i = i + 1 { set.bits[i] = 0xFFFFFFFFFFFFFFFF; }
+    return 0;
+}
+
+pub fn sigaddset(set: *mut sigset_t, signum: i32) -> i32 {
+    let sig = signum - 1;
+    set.bits[@as(usize, sig) / 64] = set.bits[@as(usize, sig) / 64] | (@as(u64, 1) << (@as(u64, sig) % 64));
+    return 0;
+}
+
+pub fn sigdelset(set: *mut sigset_t, signum: i32) -> i32 {
+    let sig = signum - 1;
+    set.bits[@as(usize, sig) / 64] = set.bits[@as(usize, sig) / 64] & ~(@as(u64, 1) << (@as(u64, sig) % 64));
+    return 0;
+}
+
+pub fn sigismember(set: *sigset_t, signum: i32) -> i32 {
+    let sig = signum - 1;
+    if (set.bits[@as(usize, sig) / 64] & (@as(u64, 1) << (@as(u64, sig) % 64))) != 0 { return 1; }
+    return 0;
+}
+
+// ============================================================================
+// sigaction structure (Linux x86-64 kernel layout)
+// ============================================================================
+
+pub struct sigaction {
+    sa_handler: usize,   // handler function pointer or SIG_DFL/SIG_IGN
+    sa_flags: u64,
+    sa_restorer: usize,  // pointer to signal return trampoline
+    sa_mask: sigset_t,
+}
+
+// Signal handler type
+pub type sighandler_t = fn(i32);
+
+// ============================================================================
+// Signal table for simple signal() interface
+// ============================================================================
+
+var signal_handlers: [64]usize;  // handler pointers indexed by signal number
+
+// ============================================================================
+// Core functions: signal, sigaction, raise, kill
+// ============================================================================
+
+pub fn sigaction_set(signum: i32, act: *sigaction, oldact: *mut sigaction) -> i32 {
+    // rt_sigaction(signum, act, oldact, sigsetsize=8)
+    let ret = os.syscall4(SYS_RT_SIGACTION, @as(i64, signum), @as(i64, act), @as(i64, oldact), 8);
+    return @as(i32, ret);
+}
+
+pub fn signal(signum: i32, handler: sighandler_t) -> sighandler_t {
+    var act: sigaction;
+    var oldact: sigaction;
+
+    act.sa_handler = @as(usize, handler);
+    act.sa_flags = SA_RESTART;
+    sigemptyset(&mut act.sa_mask);
+    act.sa_restorer = 0;
+
+    let ret = sigaction_set(signum, &act, &mut oldact);
+    if ret < 0 {
+        return @as(sighandler_t, SIG_ERR);
+    }
+    return @as(sighandler_t, oldact.sa_handler);
+}
+
+pub fn raise(sig: i32) -> i32 {
+    let tid = os.syscall0(186);  // SYS_GETTID
+    let pid = @as(i64, os.getpid());
+    let ret = os.syscall3(SYS_TGKILL, pid, tid, @as(i64, sig));
+    return @as(i32, ret);
+}
+
+pub fn kill(pid: i32, sig: i32) -> i32 {
+    let ret = os.syscall2(SYS_KILL, @as(i64, pid), @as(i64, sig));
+    return @as(i32, ret);
+}
+
+// ============================================================================
+// Signal mask: sigprocmask
+// ============================================================================
+
+pub const SIG_BLOCK: i32   = 0;
+pub const SIG_UNBLOCK: i32 = 1;
+pub const SIG_SETMASK: i32 = 2;
+
+pub fn sigprocmask(how: i32, set: *sigset_t, oldset: *mut sigset_t) -> i32 {
+    let ret = os.syscall4(SYS_RT_SIGPROCMASK, @as(i64, how), @as(i64, set), @as(i64, oldset), 8);
+    return @as(i32, ret);
+}
+
+// ============================================================================
+// Convenience: pause, alarm (via syscall)
+// ============================================================================
+
+pub fn pause() -> i32 {
+    // SYS_PAUSE = 34
+    let ret = os.syscall0(34);
+    return @as(i32, ret);
+}
+
+pub fn alarm(seconds: u32) -> u32 {
+    // SYS_ALARM = 37
+    let ret = os.syscall1(37, @as(i64, seconds));
+    return @as(u32, ret);
+}

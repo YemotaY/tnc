@@ -1,0 +1,183 @@
+// ============================================================================
+// tnC Standard Library — wctype (<wctype.h> equivalent)
+// ============================================================================
+// Wide character classification and transformation. No libc.
+// Operates on Unicode code points (wchar_t = u32).
+
+mod std.wctype;
+
+import std.wchar;
+
+// ============================================================================
+// Types
+// ============================================================================
+
+pub type wctrans_t = i32;
+pub type wctype_t  = i32;
+
+// Class identifiers for iswctype
+pub const WC_ALNUM: wctype_t  = 1;
+pub const WC_ALPHA: wctype_t  = 2;
+pub const WC_BLANK: wctype_t  = 3;
+pub const WC_CNTRL: wctype_t  = 4;
+pub const WC_DIGIT: wctype_t  = 5;
+pub const WC_GRAPH: wctype_t  = 6;
+pub const WC_LOWER: wctype_t  = 7;
+pub const WC_PRINT: wctype_t  = 8;
+pub const WC_PUNCT: wctype_t  = 9;
+pub const WC_SPACE: wctype_t  = 10;
+pub const WC_UPPER: wctype_t  = 11;
+pub const WC_XDIGIT: wctype_t = 12;
+
+// Transform identifiers for towctrans
+pub const WC_TOLOWER: wctrans_t = 1;
+pub const WC_TOUPPER: wctrans_t = 2;
+
+// ============================================================================
+// Classification functions (ASCII range; full Unicode would need tables)
+// ============================================================================
+
+pub fn iswalnum(wc: wchar.wint_t) -> i32 {
+    if iswalpha(wc) != 0 or iswdigit(wc) != 0 { return 1; }
+    return 0;
+}
+
+pub fn iswalpha(wc: wchar.wint_t) -> i32 {
+    if (wc >= 'A' and wc <= 'Z') or (wc >= 'a' and wc <= 'z') { return 1; }
+    // Basic Latin extended detection for Unicode letters
+    if wc >= 0xC0 and wc <= 0x24F { return 1; }  // Latin Extended
+    return 0;
+}
+
+pub fn iswblank(wc: wchar.wint_t) -> i32 {
+    if wc == ' ' or wc == '\t' { return 1; }
+    return 0;
+}
+
+pub fn iswcntrl(wc: wchar.wint_t) -> i32 {
+    if wc < 0x20 or wc == 0x7F { return 1; }
+    return 0;
+}
+
+pub fn iswdigit(wc: wchar.wint_t) -> i32 {
+    if wc >= '0' and wc <= '9' { return 1; }
+    return 0;
+}
+
+pub fn iswgraph(wc: wchar.wint_t) -> i32 {
+    if wc > 0x20 and wc != 0x7F { return 1; }
+    return 0;
+}
+
+pub fn iswlower(wc: wchar.wint_t) -> i32 {
+    if wc >= 'a' and wc <= 'z' { return 1; }
+    if wc >= 0xE0 and wc <= 0xFF and wc != 0xF7 { return 1; }
+    return 0;
+}
+
+pub fn iswprint(wc: wchar.wint_t) -> i32 {
+    if wc >= 0x20 and wc != 0x7F { return 1; }
+    return 0;
+}
+
+pub fn iswpunct(wc: wchar.wint_t) -> i32 {
+    if iswgraph(wc) != 0 and iswalnum(wc) == 0 { return 1; }
+    return 0;
+}
+
+pub fn iswspace(wc: wchar.wint_t) -> i32 {
+    if wc == ' ' or wc == '\t' or wc == '\n' or wc == '\r' or wc == '\f' or wc == 0x0B { return 1; }
+    return 0;
+}
+
+pub fn iswupper(wc: wchar.wint_t) -> i32 {
+    if wc >= 'A' and wc <= 'Z' { return 1; }
+    if wc >= 0xC0 and wc <= 0xDF and wc != 0xD7 { return 1; }
+    return 0;
+}
+
+pub fn iswxdigit(wc: wchar.wint_t) -> i32 {
+    if (wc >= '0' and wc <= '9') or (wc >= 'a' and wc <= 'f') or (wc >= 'A' and wc <= 'F') { return 1; }
+    return 0;
+}
+
+// ============================================================================
+// Generic classification by type name
+// ============================================================================
+
+pub fn wctype(property: *u8) -> wctype_t {
+    // Match property name to type id
+    if property[0] == 'a' {
+        if property[1] == 'l' {
+            if property[2] == 'n' { return WC_ALNUM; }  // "alnum"
+            if property[2] == 'p' { return WC_ALPHA; }  // "alpha"
+        }
+    }
+    if property[0] == 'b' { return WC_BLANK; }   // "blank"
+    if property[0] == 'c' { return WC_CNTRL; }   // "cntrl"
+    if property[0] == 'd' { return WC_DIGIT; }   // "digit"
+    if property[0] == 'g' { return WC_GRAPH; }   // "graph"
+    if property[0] == 'l' { return WC_LOWER; }   // "lower"
+    if property[0] == 'p' {
+        if property[1] == 'r' { return WC_PRINT; }  // "print"
+        if property[1] == 'u' { return WC_PUNCT; }  // "punct"
+    }
+    if property[0] == 's' { return WC_SPACE; }   // "space"
+    if property[0] == 'u' { return WC_UPPER; }   // "upper"
+    if property[0] == 'x' { return WC_XDIGIT; }  // "xdigit"
+    return 0;
+}
+
+pub fn iswctype(wc: wchar.wint_t, charclass: wctype_t) -> i32 {
+    match charclass {
+        WC_ALNUM  => return iswalnum(wc),
+        WC_ALPHA  => return iswalpha(wc),
+        WC_BLANK  => return iswblank(wc),
+        WC_CNTRL  => return iswcntrl(wc),
+        WC_DIGIT  => return iswdigit(wc),
+        WC_GRAPH  => return iswgraph(wc),
+        WC_LOWER  => return iswlower(wc),
+        WC_PRINT  => return iswprint(wc),
+        WC_PUNCT  => return iswpunct(wc),
+        WC_SPACE  => return iswspace(wc),
+        WC_UPPER  => return iswupper(wc),
+        WC_XDIGIT => return iswxdigit(wc),
+        _ => return 0,
+    }
+}
+
+// ============================================================================
+// Case conversion
+// ============================================================================
+
+pub fn towlower(wc: wchar.wint_t) -> wchar.wint_t {
+    if wc >= 'A' and wc <= 'Z' { return wc + 32; }
+    if wc >= 0xC0 and wc <= 0xDE and wc != 0xD7 { return wc + 32; }
+    return wc;
+}
+
+pub fn towupper(wc: wchar.wint_t) -> wchar.wint_t {
+    if wc >= 'a' and wc <= 'z' { return wc - 32; }
+    if wc >= 0xE0 and wc <= 0xFE and wc != 0xF7 { return wc - 32; }
+    return wc;
+}
+
+// ============================================================================
+// Generic transformation
+// ============================================================================
+
+pub fn wctrans(property: *u8) -> wctrans_t {
+    if property[0] == 't' and property[1] == 'o' {
+        if property[2] == 'l' { return WC_TOLOWER; }
+        if property[2] == 'u' { return WC_TOUPPER; }
+    }
+    return 0;
+}
+
+pub fn towctrans(wc: wchar.wint_t, desc: wctrans_t) -> wchar.wint_t {
+    match desc {
+        WC_TOLOWER => return towlower(wc),
+        WC_TOUPPER => return towupper(wc),
+        _ => return wc,
+    }
+}

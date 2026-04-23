@@ -1,0 +1,429 @@
+// ============================================================================
+// tnC Standard Library — Collections
+// ============================================================================
+// Dynamic array (Vec), hash map, and other data structures. No libc.
+
+mod std.collections;
+
+use std.mem;
+use std.str;
+
+// ============================================================================
+// Vec[T] — Dynamic Array
+// ============================================================================
+
+pub struct Vec[T] {
+    data: *mut T,
+    len: usize,
+    capacity: usize,
+}
+
+impl Vec[T] {
+    pub fn new() -> Vec[T] {
+        return Vec[T] {
+            data: @as(*mut T, 0),
+            len: 0,
+            capacity: 0,
+        };
+    }
+
+    pub fn with_capacity(cap: usize) -> Vec[T] {
+        return Vec[T] {
+            data: mem.alloc[T](@as(u32, cap)),
+            len: 0,
+            capacity: cap,
+        };
+    }
+
+    fn grow(mut self) {
+        let new_cap = if self.capacity == 0 { 8 } else { self.capacity * 2 };
+        let new_data = mem.alloc[T](@as(u32, new_cap));
+        if self.len > 0 {
+            mem.copy(@as(*mut u8, new_data), @as(*u8, self.data),
+                     self.len * @sizeof(T));
+        }
+        if self.data != @as(*mut T, 0) {
+            mem.free(@as(*mut u8, self.data));
+        }
+        self.data = new_data;
+        self.capacity = new_cap;
+    }
+
+    pub fn push(mut self, item: T) {
+        if self.len >= self.capacity {
+            self.grow();
+        }
+        self.data[self.len] = item;
+        self.len = self.len + 1;
+    }
+
+    pub fn pop(mut self) -> Option[T] {
+        if self.len == 0 {
+            return Option.None;
+        }
+        self.len = self.len - 1;
+        return Option.Some(self.data[self.len]);
+    }
+
+    pub fn get(self, index: usize) -> Option[T] {
+        if index >= self.len {
+            return Option.None;
+        }
+        return Option.Some(self.data[index]);
+    }
+
+    pub fn set(mut self, index: usize, value: T) {
+        if index < self.len {
+            self.data[index] = value;
+        }
+    }
+
+    pub fn last(self) -> Option[T] {
+        if self.len == 0 { return Option.None; }
+        return Option.Some(self.data[self.len - 1]);
+    }
+
+    pub fn first(self) -> Option[T] {
+        if self.len == 0 { return Option.None; }
+        return Option.Some(self.data[0]);
+    }
+
+    pub fn clear(mut self) {
+        self.len = 0;
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.len == 0;
+    }
+
+    pub fn swap_remove(mut self, index: usize) -> Option[T] {
+        if index >= self.len { return Option.None; }
+        let item = self.data[index];
+        self.len = self.len - 1;
+        if index != self.len {
+            self.data[index] = self.data[self.len];
+        }
+        return Option.Some(item);
+    }
+
+    pub fn insert(mut self, index: usize, item: T) {
+        if self.len >= self.capacity {
+            self.grow();
+        }
+        // Shift elements right
+        var i = self.len;
+        while i > index {
+            self.data[i] = self.data[i - 1];
+            i = i - 1;
+        }
+        self.data[index] = item;
+        self.len = self.len + 1;
+    }
+
+    pub fn remove(mut self, index: usize) -> Option[T] {
+        if index >= self.len { return Option.None; }
+        let item = self.data[index];
+        // Shift elements left
+        for var i = index; i < self.len - 1; i = i + 1 {
+            self.data[i] = self.data[i + 1];
+        }
+        self.len = self.len - 1;
+        return Option.Some(item);
+    }
+
+    pub fn reverse(mut self) {
+        if self.len < 2 { return; }
+        var lo: usize = 0;
+        var hi = self.len - 1;
+        while lo < hi {
+            let tmp = self.data[lo];
+            self.data[lo] = self.data[hi];
+            self.data[hi] = tmp;
+            lo = lo + 1;
+            hi = hi - 1;
+        }
+    }
+
+    pub fn as_slice(self) -> []T {
+        return self.data[0..self.len];
+    }
+
+    pub fn free(mut self) {
+        if self.data != @as(*mut T, 0) {
+            mem.free(@as(*mut u8, self.data));
+        }
+        self.data = @as(*mut T, 0);
+        self.len = 0;
+        self.capacity = 0;
+    }
+}
+
+// ============================================================================
+// HashMap[K, V] — Hash Map (open addressing, linear probing)
+// ============================================================================
+
+const HASH_EMPTY: u8   = 0;
+const HASH_OCCUPIED: u8 = 1;
+const HASH_DELETED: u8  = 2;
+const INITIAL_BUCKETS: usize = 16;
+const LOAD_FACTOR_NUM: usize = 7;   // 70% load factor
+const LOAD_FACTOR_DEN: usize = 10;
+
+struct HashEntry[K, V] {
+    key: K,
+    value: V,
+    state: u8,
+}
+
+pub struct HashMap[K, V] {
+    entries: *mut HashEntry[K, V],
+    capacity: usize,
+    len: usize,
+}
+
+impl HashMap[K, V] {
+    pub fn new() -> HashMap[K, V] {
+        let entries = mem.alloc_zeroed[HashEntry[K, V]](@as(u32, INITIAL_BUCKETS));
+        return HashMap[K, V] {
+            entries: entries,
+            capacity: INITIAL_BUCKETS,
+            len: 0,
+        };
+    }
+
+    fn hash_key(self, key: K) -> usize {
+        // FNV-1a hash for byte slices
+        // For other types, this will need trait-based hashing
+        var hash: u64 = 14695981039346656037;
+        let bytes = @as(*u8, &key);
+        let size = @sizeof(K);
+        for var i: usize = 0; i < size; i = i + 1 {
+            hash = hash ^ @as(u64, bytes[i]);
+            hash = hash * 1099511628211;
+        }
+        return @as(usize, hash);
+    }
+
+    fn find_slot(self, key: K) -> usize {
+        let h = self.hash_key(key) % self.capacity;
+        var idx = h;
+        var first_deleted: i64 = -1;
+
+        loop {
+            let entry = &self.entries[idx];
+            if entry.state == HASH_EMPTY {
+                if first_deleted >= 0 {
+                    return @as(usize, first_deleted);
+                }
+                return idx;
+            }
+            if entry.state == HASH_DELETED {
+                if first_deleted < 0 {
+                    first_deleted = @as(i64, idx);
+                }
+            }
+            if entry.state == HASH_OCCUPIED {
+                // Compare keys (byte-level comparison)
+                if mem.eq(@as(*u8, &entry.key), @as(*u8, &key), @sizeof(K)) {
+                    return idx;
+                }
+            }
+            idx = (idx + 1) % self.capacity;
+            if idx == h { break; }
+        }
+        if first_deleted >= 0 {
+            return @as(usize, first_deleted);
+        }
+        return h;
+    }
+
+    fn should_grow(self) -> bool {
+        return self.len * LOAD_FACTOR_DEN > self.capacity * LOAD_FACTOR_NUM;
+    }
+
+    fn grow(mut self) {
+        let old_entries = self.entries;
+        let old_capacity = self.capacity;
+        self.capacity = self.capacity * 2;
+        self.entries = mem.alloc_zeroed[HashEntry[K, V]](@as(u32, self.capacity));
+        self.len = 0;
+
+        for var i: usize = 0; i < old_capacity; i = i + 1 {
+            if old_entries[i].state == HASH_OCCUPIED {
+                self.insert(old_entries[i].key, old_entries[i].value);
+            }
+        }
+        mem.free(@as(*mut u8, old_entries));
+    }
+
+    pub fn insert(mut self, key: K, value: V) {
+        if self.should_grow() {
+            self.grow();
+        }
+        let idx = self.find_slot(key);
+        let entry = &mut self.entries[idx];
+        if entry.state != HASH_OCCUPIED {
+            self.len = self.len + 1;
+        }
+        entry.key = key;
+        entry.value = value;
+        entry.state = HASH_OCCUPIED;
+    }
+
+    pub fn get(self, key: K) -> Option[V] {
+        let idx = self.find_slot(key);
+        let entry = &self.entries[idx];
+        if entry.state == HASH_OCCUPIED and
+           mem.eq(@as(*u8, &entry.key), @as(*u8, &key), @sizeof(K)) {
+            return Option.Some(entry.value);
+        }
+        return Option.None;
+    }
+
+    pub fn remove(mut self, key: K) -> Option[V] {
+        let idx = self.find_slot(key);
+        let entry = &mut self.entries[idx];
+        if entry.state == HASH_OCCUPIED and
+           mem.eq(@as(*u8, &entry.key), @as(*u8, &key), @sizeof(K)) {
+            entry.state = HASH_DELETED;
+            self.len = self.len - 1;
+            return Option.Some(entry.value);
+        }
+        return Option.None;
+    }
+
+    pub fn contains(self, key: K) -> bool {
+        let idx = self.find_slot(key);
+        let entry = &self.entries[idx];
+        return entry.state == HASH_OCCUPIED and
+               mem.eq(@as(*u8, &entry.key), @as(*u8, &key), @sizeof(K));
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.len == 0;
+    }
+
+    pub fn clear(mut self) {
+        mem.zero(@as(*mut u8, self.entries),
+                 self.capacity * @sizeof(HashEntry[K, V]));
+        self.len = 0;
+    }
+
+    pub fn free(mut self) {
+        mem.free(@as(*mut u8, self.entries));
+        self.entries = @as(*mut HashEntry[K, V], 0);
+        self.capacity = 0;
+        self.len = 0;
+    }
+}
+
+// ============================================================================
+// RingBuffer[T] — Fixed-size circular buffer
+// ============================================================================
+
+pub struct RingBuffer[T] {
+    data: *mut T,
+    capacity: usize,
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl RingBuffer[T] {
+    pub fn new(capacity: usize) -> RingBuffer[T] {
+        return RingBuffer[T] {
+            data: mem.alloc[T](@as(u32, capacity)),
+            capacity: capacity,
+            head: 0,
+            tail: 0,
+            len: 0,
+        };
+    }
+
+    pub fn push_back(mut self, item: T) -> bool {
+        if self.len >= self.capacity { return false; }
+        self.data[self.tail] = item;
+        self.tail = (self.tail + 1) % self.capacity;
+        self.len = self.len + 1;
+        return true;
+    }
+
+    pub fn pop_front(mut self) -> Option[T] {
+        if self.len == 0 { return Option.None; }
+        let item = self.data[self.head];
+        self.head = (self.head + 1) % self.capacity;
+        self.len = self.len - 1;
+        return Option.Some(item);
+    }
+
+    pub fn peek_front(self) -> Option[T] {
+        if self.len == 0 { return Option.None; }
+        return Option.Some(self.data[self.head]);
+    }
+
+    pub fn is_empty(self) -> bool {
+        return self.len == 0;
+    }
+
+    pub fn is_full(self) -> bool {
+        return self.len >= self.capacity;
+    }
+
+    pub fn free(mut self) {
+        mem.free(@as(*mut u8, self.data));
+        self.data = @as(*mut T, 0);
+        self.capacity = 0;
+        self.len = 0;
+    }
+}
+
+// ============================================================================
+// BitSet — Compact bit array
+// ============================================================================
+
+pub struct BitSet {
+    data: *mut u64,
+    capacity: usize,   // in bits
+}
+
+impl BitSet {
+    pub fn new(num_bits: usize) -> BitSet {
+        let words = (num_bits + 63) / 64;
+        return BitSet {
+            data: mem.alloc_zeroed[u64](@as(u32, words)),
+            capacity: num_bits,
+        };
+    }
+
+    pub fn set(mut self, bit: usize) {
+        if bit >= self.capacity { return; }
+        let word = bit / 64;
+        let pos = bit % 64;
+        self.data[word] = self.data[word] | (@as(u64, 1) << pos);
+    }
+
+    pub fn clear(mut self, bit: usize) {
+        if bit >= self.capacity { return; }
+        let word = bit / 64;
+        let pos = bit % 64;
+        self.data[word] = self.data[word] & ~(@as(u64, 1) << pos);
+    }
+
+    pub fn test(self, bit: usize) -> bool {
+        if bit >= self.capacity { return false; }
+        let word = bit / 64;
+        let pos = bit % 64;
+        return (self.data[word] & (@as(u64, 1) << pos)) != 0;
+    }
+
+    pub fn clear_all(mut self) {
+        let words = (self.capacity + 63) / 64;
+        mem.zero(@as(*mut u8, self.data), words * 8);
+    }
+
+    pub fn free(mut self) {
+        mem.free(@as(*mut u8, self.data));
+        self.data = @as(*mut u64, 0);
+        self.capacity = 0;
+    }
+}

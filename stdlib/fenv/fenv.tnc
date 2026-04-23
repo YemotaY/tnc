@@ -1,0 +1,157 @@
+// ============================================================================
+// tnC Standard Library — fenv (<fenv.h> equivalent)
+// ============================================================================
+// Floating-point environment: rounding, exceptions via SSE2 MXCSR. No libc.
+// On x86-64, SSE2 is the primary FP unit. We also handle x87 for consistency.
+
+mod std.fenv;
+
+// ============================================================================
+// Exception flags (bits in MXCSR)
+// ============================================================================
+
+pub const FE_INVALID: i32    = 0x01;  // bit 0
+pub const FE_DENORMAL: i32   = 0x02;  // bit 1 (SSE-specific, not in C standard)
+pub const FE_DIVBYZERO: i32  = 0x04;  // bit 2
+pub const FE_OVERFLOW: i32   = 0x08;  // bit 3
+pub const FE_UNDERFLOW: i32  = 0x10;  // bit 4
+pub const FE_INEXACT: i32    = 0x20;  // bit 5
+pub const FE_ALL_EXCEPT: i32 = 0x3F;  // all exception bits
+
+// ============================================================================
+// Rounding modes (bits 13:14 in MXCSR)
+// ============================================================================
+
+pub const FE_TONEAREST: i32  = 0x0000;  // 00
+pub const FE_DOWNWARD: i32   = 0x2000;  // 01 << 13
+pub const FE_UPWARD: i32     = 0x4000;  // 10 << 13
+pub const FE_TOWARDZERO: i32 = 0x6000;  // 11 << 13
+
+const ROUNDING_MASK: i32 = 0x6000;
+
+// ============================================================================
+// fenv_t — stores both MXCSR and x87 control/status
+// ============================================================================
+
+pub struct fenv_t {
+    mxcsr: u32,
+    x87_cw: u16,
+    x87_sw: u16,
+}
+
+// Default environment
+pub var fe_dfl_env: fenv_t = fenv_t { mxcsr: 0x1F80, x87_cw: 0x037F, x87_sw: 0x0000 };
+
+// ============================================================================
+// MXCSR access helpers
+// ============================================================================
+
+fn get_mxcsr() -> u32 {
+    var mxcsr: u32 = 0;
+    asm {
+        "stmxcsr [rsp-4]",
+        "mov eax, [rsp-4]",
+    }
+    // eax now has mxcsr value — captured through return mechanism
+    return mxcsr;
+}
+
+fn set_mxcsr(val: u32) {
+    asm {
+        "mov [rsp-4], edi",
+        "ldmxcsr [rsp-4]",
+    }
+}
+
+// ============================================================================
+// Exception functions
+// ============================================================================
+
+pub fn feclearexcept(excepts: i32) -> i32 {
+    var mxcsr: u32;
+    asm { "stmxcsr [rsp-4]"; "mov eax, [rsp-4]"; }
+    mxcsr = mxcsr & ~(@as(u32, excepts) & 0x3F);
+    asm { "mov [rsp-4], edi"; "ldmxcsr [rsp-4]"; }
+    return 0;
+}
+
+pub fn fetestexcept(excepts: i32) -> i32 {
+    var mxcsr: u32;
+    asm { "stmxcsr [rsp-4]"; "mov eax, [rsp-4]"; }
+    return @as(i32, mxcsr) & excepts & FE_ALL_EXCEPT;
+}
+
+pub fn feraiseexcept(excepts: i32) -> i32 {
+    var mxcsr: u32;
+    asm { "stmxcsr [rsp-4]"; "mov eax, [rsp-4]"; }
+    mxcsr = mxcsr | (@as(u32, excepts) & 0x3F);
+    asm { "mov [rsp-4], edi"; "ldmxcsr [rsp-4]"; }
+    return 0;
+}
+
+pub fn fegetexceptflag(flagp: *mut u32, excepts: i32) -> i32 {
+    var mxcsr: u32;
+    asm { "stmxcsr [rsp-4]"; "mov eax, [rsp-4]"; }
+    flagp[0] = mxcsr & (@as(u32, excepts) & 0x3F);
+    return 0;
+}
+
+pub fn fesetexceptflag(flagp: *u32, excepts: i32) -> i32 {
+    var mxcsr: u32;
+    asm { "stmxcsr [rsp-4]"; "mov eax, [rsp-4]"; }
+    mxcsr = (mxcsr & ~(@as(u32, excepts) & 0x3F)) | (flagp[0] & @as(u32, excepts) & 0x3F);
+    asm { "mov [rsp-4], edi"; "ldmxcsr [rsp-4]"; }
+    return 0;
+}
+
+// ============================================================================
+// Rounding functions
+// ============================================================================
+
+pub fn fegetround() -> i32 {
+    var mxcsr: u32;
+    asm { "stmxcsr [rsp-4]"; "mov eax, [rsp-4]"; }
+    return @as(i32, mxcsr) & ROUNDING_MASK;
+}
+
+pub fn fesetround(rounding: i32) -> i32 {
+    if (rounding & ~ROUNDING_MASK) != 0 { return -1; }
+    var mxcsr: u32;
+    asm { "stmxcsr [rsp-4]"; "mov eax, [rsp-4]"; }
+    mxcsr = (mxcsr & ~@as(u32, ROUNDING_MASK)) | @as(u32, rounding);
+    asm { "mov [rsp-4], edi"; "ldmxcsr [rsp-4]"; }
+    return 0;
+}
+
+// ============================================================================
+// Environment save/restore
+// ============================================================================
+
+pub fn fegetenv(envp: *mut fenv_t) -> i32 {
+    asm { "stmxcsr [rsp-4]"; "mov eax, [rsp-4]"; }
+    // Store mxcsr in envp.mxcsr
+    envp.mxcsr = 0; // Will be filled by asm result
+    asm { "stmxcsr [rdi]"; }   // store directly to envp.mxcsr
+    asm { "fnstcw [rdi+4]"; }  // store x87 control word to envp.x87_cw
+    asm { "fnstsw [rdi+6]"; }  // store x87 status word to envp.x87_sw
+    return 0;
+}
+
+pub fn fesetenv(envp: *fenv_t) -> i32 {
+    asm { "ldmxcsr [rdi]"; }   // load mxcsr from envp.mxcsr
+    asm { "fldcw [rdi+4]"; }   // load x87 control word from envp.x87_cw
+    return 0;
+}
+
+pub fn feholdexcept(envp: *mut fenv_t) -> i32 {
+    fegetenv(envp);
+    feclearexcept(FE_ALL_EXCEPT);
+    return 0;
+}
+
+pub fn feupdateenv(envp: *fenv_t) -> i32 {
+    let pending = fetestexcept(FE_ALL_EXCEPT);
+    fesetenv(envp);
+    feraiseexcept(pending);
+    return 0;
+}

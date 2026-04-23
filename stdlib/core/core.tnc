@@ -1,0 +1,244 @@
+// ============================================================================
+// tnC Standard Library — Core / Prelude
+// ============================================================================
+// Built-in types, traits, and fundamental definitions.
+// Automatically imported into every tnC module.
+
+mod std.core;
+
+// ============================================================================
+// Option[T] — Nullable value
+// ============================================================================
+
+pub enum Option[T] {
+    Some(T),
+    None,
+}
+
+impl Option[T] {
+    pub fn is_some(self) -> bool {
+        match self {
+            Option.Some(_) => return true,
+            Option.None => return false,
+        }
+    }
+
+    pub fn is_none(self) -> bool {
+        return !self.is_some();
+    }
+
+    pub fn unwrap(self) -> T {
+        match self {
+            Option.Some(val) => return val,
+            Option.None => {
+                // Panic: unwrap on None
+                @panic("unwrap called on None");
+            },
+        }
+    }
+
+    pub fn unwrap_or(self, default: T) -> T {
+        match self {
+            Option.Some(val) => return val,
+            Option.None => return default,
+        }
+    }
+
+    pub fn map[U](self, f: fn(T) -> U) -> Option[U] {
+        match self {
+            Option.Some(val) => return Option.Some(f(val)),
+            Option.None => return Option.None,
+        }
+    }
+
+    pub fn and_then[U](self, f: fn(T) -> Option[U]) -> Option[U] {
+        match self {
+            Option.Some(val) => return f(val),
+            Option.None => return Option.None,
+        }
+    }
+}
+
+// ============================================================================
+// Result[T, E] — Error handling
+// ============================================================================
+
+pub enum Result[T, E] {
+    Ok(T),
+    Err(E),
+}
+
+impl Result[T, E] {
+    pub fn is_ok(self) -> bool {
+        match self {
+            Result.Ok(_) => return true,
+            Result.Err(_) => return false,
+        }
+    }
+
+    pub fn is_err(self) -> bool {
+        return !self.is_ok();
+    }
+
+    pub fn unwrap(self) -> T {
+        match self {
+            Result.Ok(val) => return val,
+            Result.Err(_) => {
+                @panic("unwrap called on Err");
+            },
+        }
+    }
+
+    pub fn unwrap_or(self, default: T) -> T {
+        match self {
+            Result.Ok(val) => return val,
+            Result.Err(_) => return default,
+        }
+    }
+
+    pub fn unwrap_err(self) -> E {
+        match self {
+            Result.Ok(_) => {
+                @panic("unwrap_err called on Ok");
+            },
+            Result.Err(err) => return err,
+        }
+    }
+
+    pub fn map[U](self, f: fn(T) -> U) -> Result[U, E] {
+        match self {
+            Result.Ok(val) => return Result.Ok(f(val)),
+            Result.Err(err) => return Result.Err(err),
+        }
+    }
+
+    pub fn map_err[F](self, f: fn(E) -> F) -> Result[T, F] {
+        match self {
+            Result.Ok(val) => return Result.Ok(val),
+            Result.Err(err) => return Result.Err(f(err)),
+        }
+    }
+
+    pub fn and_then[U](self, f: fn(T) -> Result[U, E]) -> Result[U, E] {
+        match self {
+            Result.Ok(val) => return f(val),
+            Result.Err(err) => return Result.Err(err),
+        }
+    }
+}
+
+// ============================================================================
+// Core traits
+// ============================================================================
+
+pub trait Copy {
+    // Marker trait: type can be trivially copied
+}
+
+pub trait Drop {
+    fn drop(mut self);
+}
+
+pub trait Default {
+    fn default() -> Self;
+}
+
+pub trait Clone {
+    fn clone(self) -> Self;
+}
+
+pub trait Eq {
+    fn eq(self, other: Self) -> bool;
+    fn ne(self, other: Self) -> bool {
+        return !self.eq(other);
+    }
+}
+
+pub trait Ord {
+    fn cmp(self, other: Self) -> i32;
+
+    fn lt(self, other: Self) -> bool {
+        return self.cmp(other) < 0;
+    }
+    fn le(self, other: Self) -> bool {
+        return self.cmp(other) <= 0;
+    }
+    fn gt(self, other: Self) -> bool {
+        return self.cmp(other) > 0;
+    }
+    fn ge(self, other: Self) -> bool {
+        return self.cmp(other) >= 0;
+    }
+}
+
+pub trait Hash {
+    fn hash(self) -> u64;
+}
+
+pub trait Display {
+    fn display(self, w: *mut std.io.Writer);
+}
+
+pub trait Debug {
+    fn debug(self, w: *mut std.io.Writer);
+}
+
+pub trait Iterator {
+    type Item;
+    fn next(mut self) -> Option[Self.Item];
+}
+
+pub trait Into[T] {
+    fn into(self) -> T;
+}
+
+pub trait From[T] {
+    fn from(val: T) -> Self;
+}
+
+// ============================================================================
+// Panic and abort
+// ============================================================================
+
+pub fn panic(msg: []u8) -> ! {
+    // Write panic message to stderr
+    use std.os;
+    os.write(os.STDERR, "panic: ".ptr, 7);
+    os.write(os.STDERR, msg.ptr, msg.len);
+    os.write(os.STDERR, "\n".ptr, 1);
+    os.exit(1);
+}
+
+pub fn abort() -> ! {
+    use std.os;
+    os.exit(134); // SIGABRT-like
+}
+
+pub fn unreachable() -> ! {
+    panic("entered unreachable code");
+}
+
+pub fn assert(cond: bool) {
+    if !cond {
+        panic("assertion failed");
+    }
+}
+
+pub fn assert_eq[T: Eq](a: T, b: T) {
+    if !a.eq(b) {
+        panic("assertion failed: values not equal");
+    }
+}
+
+pub fn assert_ne[T: Eq](a: T, b: T) {
+    if a.eq(b) {
+        panic("assertion failed: values are equal");
+    }
+}
+
+pub fn debug_assert(cond: bool) {
+    // Only active in debug builds
+    @if_debug {
+        assert(cond);
+    }
+}

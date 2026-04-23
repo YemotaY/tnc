@@ -1,0 +1,1190 @@
+// ============================================================================
+// tnC Compiler — Parser
+// ============================================================================
+// Recursive descent parser: transforms tokens into an Abstract Syntax Tree.
+
+mod compiler.parser;
+
+use std.mem;
+use std.io;
+use std.str;
+use compiler.lexer.{Token, TokenKind, SourceLocation};
+
+// ============================================================================
+// AST Node Types
+// ============================================================================
+
+pub enum TypeExpr {
+    Named([]u8),                        // i32, MyStruct, etc.
+    Pointer(bool, *TypeExpr),           // *T or *mut T (bool = mutable)
+    Array(u64, *TypeExpr),              // [N]T
+    Slice(bool, *TypeExpr),             // []T or []mut T
+    Function(*[]TypeExpr, *TypeExpr),   // fn(A, B) -> R
+    Void,
+}
+
+pub enum Expr {
+    IntLiteral(i64),
+    FloatLiteral(f64),
+    BoolLiteral(bool),
+    StringLiteral([]u8),
+    CharLiteral(u8),
+    Identifier([]u8),
+    Binary(BinOp, *Expr, *Expr),
+    Unary(UnaryOp, *Expr),
+    Call(*Expr, *[]Expr),
+    Index(*Expr, *Expr),
+    Field(*Expr, []u8),
+    Deref(*Expr),
+    AddrOf(bool, *Expr),               // &expr or &mut expr
+    Cast(*TypeExpr, *Expr),
+    StructLiteral([]u8, *[]FieldInit),
+    ArrayLiteral(*[]Expr),
+    If(*Expr, *Block, *Expr),          // condition, then, else (optional)
+    Block(*Block),
+    Assign(*Expr, *Expr),
+    CompoundAssign(BinOp, *Expr, *Expr),
+    AsmExpr(*[]AsmLine),
+}
+
+pub enum BinOp {
+    Add, Sub, Mul, Div, Mod,
+    Eq, Ne, Lt, Gt, Le, Ge,
+    And, Or,
+    BitAnd, BitOr, BitXor, Shl, Shr,
+}
+
+pub enum UnaryOp {
+    Neg,        // -
+    Not,        // not / !
+    BitNot,     // ~
+}
+
+pub struct FieldInit {
+    name: []u8,
+    value: *Expr,
+}
+
+pub struct AsmLine {
+    text: []u8,
+}
+
+pub struct Block {
+    stmts: *[]Stmt,
+}
+
+pub enum Stmt {
+    ExprStmt(*Expr),
+    VarDecl(VarDecl),
+    Return(*Expr),          // None if void return
+    If(*Expr, *Block, *Stmt),
+    While(*Expr, *Block),
+    For(ForKind, *Block),
+    Loop(*Block),
+    Break,
+    Continue,
+    Assign(*Expr, *Expr),
+    Block(*Block),
+}
+
+pub struct VarDecl {
+    name: []u8,
+    typ: *TypeExpr,         // None if inferred
+    value: *Expr,           // None if uninitialized
+    is_mutable: bool,
+    is_public: bool,
+}
+
+pub enum ForKind {
+    Iterator([]u8, *Expr),              // for x in expr
+    CStyle(*Stmt, *Expr, *Stmt),        // for init; cond; step
+}
+
+pub struct Param {
+    name: []u8,
+    typ: *TypeExpr,
+    is_mutable: bool,
+}
+
+pub struct FnDecl {
+    name: []u8,
+    params: *[]Param,
+    return_type: *TypeExpr,
+    body: *Block,
+    is_public: bool,
+    is_extern: bool,
+    attributes: *[]Attribute,
+}
+
+pub struct StructDecl {
+    name: []u8,
+    fields: *[]StructField,
+    is_public: bool,
+    attributes: *[]Attribute,
+}
+
+pub struct StructField {
+    name: []u8,
+    typ: *TypeExpr,
+    is_public: bool,
+}
+
+pub struct EnumDecl {
+    name: []u8,
+    variants: *[]EnumVariant,
+    is_public: bool,
+}
+
+pub struct EnumVariant {
+    name: []u8,
+    fields: *[]TypeExpr,    // None for unit variants
+    value: *Expr,           // explicit discriminant
+}
+
+pub struct TraitDecl {
+    name: []u8,
+    methods: *[]FnDecl,
+    is_public: bool,
+}
+
+pub struct ImplBlock {
+    target_type: []u8,
+    trait_name: []u8,       // empty if inherent impl
+    methods: *[]FnDecl,
+}
+
+pub struct Attribute {
+    name: []u8,
+    args: *[][]u8,
+}
+
+pub struct UseDecl {
+    path: *[][]u8,          // e.g., ["std", "io", "println"]
+}
+
+pub struct ModDecl {
+    path: *[][]u8,
+}
+
+pub enum TopLevel {
+    Function(FnDecl),
+    Struct(StructDecl),
+    Enum(EnumDecl),
+    Trait(TraitDecl),
+    Impl(ImplBlock),
+    Use(UseDecl),
+    Module(ModDecl),
+    Const(VarDecl),
+    TypeAlias([]u8, *TypeExpr),
+}
+
+pub struct Program {
+    items: *[]TopLevel,
+    item_count: u32,
+}
+
+impl Program {
+    pub fn node_count(self) -> u32 {
+        return self.item_count;
+    }
+}
+
+// ============================================================================
+// Parser Implementation
+// ============================================================================
+
+pub struct ParseError {
+    message: []u8,
+    loc: SourceLocation,
+}
+
+pub struct Parser {
+    tokens: []Token,
+    source: []u8,
+    pos: u32,
+    items: *mut TopLevel,
+    item_count: u32,
+    item_capacity: u32,
+    errors: *mut ParseError,
+    error_count: u32,
+}
+
+impl Parser {
+    pub fn new(tokens: []Token, source: []u8) -> Parser {
+        return Parser {
+            tokens: tokens,
+            source: source,
+            pos: 0,
+            items: mem.alloc[TopLevel](256),
+            item_count: 0,
+            item_capacity: 256,
+            errors: mem.alloc[ParseError](64),
+            error_count: 0,
+        };
+    }
+
+    pub fn parse(mut self) -> Program {
+        while not self.at_end() {
+            self.parse_top_level();
+        }
+        return Program {
+            items: self.items[0..self.item_count],
+            item_count: self.item_count,
+        };
+    }
+
+    // ---- Token access ----
+
+    fn current(self) -> Token {
+        return self.tokens[self.pos];
+    }
+
+    fn at_end(self) -> bool {
+        return self.current().kind == TokenKind.Eof;
+    }
+
+    fn advance(mut self) -> Token {
+        let tok = self.current();
+        if not self.at_end() {
+            self.pos = self.pos + 1;
+        }
+        return tok;
+    }
+
+    fn expect(mut self, kind: TokenKind) -> Token {
+        if self.current().kind == kind {
+            return self.advance();
+        }
+        self.error("unexpected token");
+        return self.current();
+    }
+
+    fn match_token(mut self, kind: TokenKind) -> bool {
+        if self.current().kind == kind {
+            self.advance();
+            return true;
+        }
+        return false;
+    }
+
+    // ---- Error handling ----
+
+    fn error(mut self, msg: []u8) {
+        if self.error_count < 64 {
+            self.errors[self.error_count] = ParseError {
+                message: msg,
+                loc: self.current().loc,
+            };
+            self.error_count = self.error_count + 1;
+        }
+    }
+
+    pub fn has_errors(self) -> bool {
+        return self.error_count > 0;
+    }
+
+    pub fn print_errors(self) {
+        for var i: u32 = 0; i < self.error_count; i = i + 1 {
+            let err = self.errors[i];
+            io.eprintln(err.loc.file, ":", err.loc.line, ":", err.loc.col,
+                        ": error: ", err.message);
+        }
+    }
+
+    // ---- Top-level parsing ----
+
+    fn parse_top_level(mut self) {
+        let is_pub = self.match_token(TokenKind.Pub);
+        var attributes = self.parse_attributes();
+
+        match self.current().kind {
+            TokenKind.Fn => self.parse_function(is_pub, attributes),
+            TokenKind.Struct => self.parse_struct(is_pub, attributes),
+            TokenKind.Enum => self.parse_enum(is_pub),
+            TokenKind.Trait => self.parse_trait(is_pub),
+            TokenKind.Impl => self.parse_impl(),
+            TokenKind.Use => self.parse_use(),
+            TokenKind.Mod => self.parse_module(),
+            TokenKind.Const => self.parse_const(is_pub),
+            TokenKind.Type => self.parse_type_alias(is_pub),
+            TokenKind.Extern => self.parse_extern(is_pub),
+            _ => {
+                self.error("expected top-level declaration");
+                self.advance();
+            },
+        }
+    }
+
+    fn parse_function(mut self, is_pub: bool, attrs: *[]Attribute) {
+        self.expect(TokenKind.Fn);
+        let name = self.expect(TokenKind.Identifier).text;
+
+        self.expect(TokenKind.LParen);
+        let params = self.parse_param_list();
+        self.expect(TokenKind.RParen);
+
+        // Return type
+        var ret_type: *TypeExpr = mem.alloc[TypeExpr](1);
+        ret_type.* = TypeExpr.Void;
+        if self.match_token(TokenKind.Arrow) {
+            ret_type = self.parse_type();
+        }
+
+        // Body
+        let body = self.parse_block();
+
+        self.add_item(TopLevel.Function(FnDecl {
+            name: name,
+            params: params,
+            return_type: ret_type,
+            body: body,
+            is_public: is_pub,
+            is_extern: false,
+            attributes: attrs,
+        }));
+    }
+
+    fn parse_param_list(mut self) -> *[]Param {
+        var params = mem.alloc[Param](16);
+        var count: u32 = 0;
+
+        // Handle self parameter
+        if self.current().kind == TokenKind.Self_ or
+           (self.current().kind == TokenKind.Mut and
+            self.tokens[self.pos + 1].kind == TokenKind.Self_) {
+            let is_mut = self.match_token(TokenKind.Mut);
+            self.advance(); // self
+            params[count] = Param {
+                name: "self",
+                typ: null,
+                is_mutable: is_mut,
+            };
+            count = count + 1;
+            if not self.match_token(TokenKind.Comma) {
+                return params[0..count];
+            }
+        }
+
+        while self.current().kind != TokenKind.RParen and not self.at_end() {
+            let is_mut = self.match_token(TokenKind.Mut);
+            let name = self.expect(TokenKind.Identifier).text;
+            self.expect(TokenKind.Colon);
+            let typ = self.parse_type();
+
+            params[count] = Param {
+                name: name,
+                typ: typ,
+                is_mutable: is_mut,
+            };
+            count = count + 1;
+
+            if not self.match_token(TokenKind.Comma) {
+                break;
+            }
+        }
+
+        return params[0..count];
+    }
+
+    fn parse_type(mut self) -> *TypeExpr {
+        var typ = mem.alloc[TypeExpr](1);
+
+        match self.current().kind {
+            TokenKind.Star => {
+                self.advance();
+                let is_mut = self.match_token(TokenKind.Mut);
+                let inner = self.parse_type();
+                typ.* = TypeExpr.Pointer(is_mut, inner);
+            },
+            TokenKind.LBracket => {
+                self.advance();
+                if self.current().kind == TokenKind.RBracket {
+                    // Slice: []T
+                    self.advance();
+                    let is_mut = self.match_token(TokenKind.Mut);
+                    let inner = self.parse_type();
+                    typ.* = TypeExpr.Slice(is_mut, inner);
+                } else {
+                    // Array: [N]T
+                    let size_tok = self.expect(TokenKind.IntLiteral);
+                    self.expect(TokenKind.RBracket);
+                    let inner = self.parse_type();
+                    typ.* = TypeExpr.Array(@as(u64, size_tok.int_value), inner);
+                }
+            },
+            TokenKind.Fn => {
+                self.advance();
+                self.expect(TokenKind.LParen);
+                var param_types = mem.alloc[TypeExpr](16);
+                var count: u32 = 0;
+                while self.current().kind != TokenKind.RParen {
+                    let pt = self.parse_type();
+                    param_types[count] = pt.*;
+                    count = count + 1;
+                    if not self.match_token(TokenKind.Comma) { break; }
+                }
+                self.expect(TokenKind.RParen);
+                var ret = mem.alloc[TypeExpr](1);
+                ret.* = TypeExpr.Void;
+                if self.match_token(TokenKind.Arrow) {
+                    ret = self.parse_type();
+                }
+                typ.* = TypeExpr.Function(param_types[0..count], ret);
+            },
+            TokenKind.Identifier => {
+                let name = self.advance().text;
+                typ.* = TypeExpr.Named(name);
+            },
+            _ => {
+                self.error("expected type");
+                typ.* = TypeExpr.Void;
+            },
+        }
+
+        return typ;
+    }
+
+    fn parse_block(mut self) -> *Block {
+        self.expect(TokenKind.LBrace);
+        var stmts = mem.alloc[Stmt](64);
+        var count: u32 = 0;
+
+        while self.current().kind != TokenKind.RBrace and not self.at_end() {
+            stmts[count] = self.parse_statement();
+            count = count + 1;
+        }
+
+        self.expect(TokenKind.RBrace);
+
+        let block = mem.alloc[Block](1);
+        block.* = Block { stmts: stmts[0..count] };
+        return block;
+    }
+
+    fn parse_statement(mut self) -> Stmt {
+        match self.current().kind {
+            TokenKind.Let => return self.parse_var_decl(false),
+            TokenKind.Var => return self.parse_var_decl(true),
+            TokenKind.Return => return self.parse_return(),
+            TokenKind.If => return self.parse_if_stmt(),
+            TokenKind.While => return self.parse_while_stmt(),
+            TokenKind.For => return self.parse_for_stmt(),
+            TokenKind.Loop => return self.parse_loop_stmt(),
+            TokenKind.Break => {
+                self.advance();
+                self.expect(TokenKind.Semicolon);
+                return Stmt.Break;
+            },
+            TokenKind.Continue => {
+                self.advance();
+                self.expect(TokenKind.Semicolon);
+                return Stmt.Continue;
+            },
+            TokenKind.LBrace => {
+                return Stmt.Block(self.parse_block());
+            },
+            _ => {
+                let expr = self.parse_expression();
+                // Check for assignment
+                if self.current().kind == TokenKind.Assign {
+                    self.advance();
+                    let rhs = self.parse_expression();
+                    self.expect(TokenKind.Semicolon);
+                    return Stmt.Assign(expr, rhs);
+                }
+                self.expect(TokenKind.Semicolon);
+                return Stmt.ExprStmt(expr);
+            },
+        }
+    }
+
+    fn parse_var_decl(mut self, is_mutable: bool) -> Stmt {
+        self.advance(); // let or var
+
+        let name = self.expect(TokenKind.Identifier).text;
+
+        var typ: *TypeExpr = null;
+        if self.match_token(TokenKind.Colon) {
+            typ = self.parse_type();
+        }
+
+        var value: *Expr = null;
+        if self.match_token(TokenKind.Assign) {
+            value = self.parse_expression();
+        }
+
+        self.expect(TokenKind.Semicolon);
+
+        return Stmt.VarDecl(VarDecl {
+            name: name,
+            typ: typ,
+            value: value,
+            is_mutable: is_mutable,
+            is_public: false,
+        });
+    }
+
+    fn parse_return(mut self) -> Stmt {
+        self.advance(); // return
+        var value: *Expr = null;
+        if self.current().kind != TokenKind.Semicolon {
+            value = self.parse_expression();
+        }
+        self.expect(TokenKind.Semicolon);
+        return Stmt.Return(value);
+    }
+
+    fn parse_if_stmt(mut self) -> Stmt {
+        self.advance(); // if
+        let cond = self.parse_expression();
+        let then_block = self.parse_block();
+
+        var else_stmt: *Stmt = null;
+        if self.match_token(TokenKind.Else) {
+            if self.current().kind == TokenKind.If {
+                let inner = self.parse_if_stmt();
+                else_stmt = mem.alloc[Stmt](1);
+                else_stmt.* = inner;
+            } else {
+                let else_block = self.parse_block();
+                else_stmt = mem.alloc[Stmt](1);
+                else_stmt.* = Stmt.Block(else_block);
+            }
+        }
+
+        return Stmt.If(cond, then_block, else_stmt);
+    }
+
+    fn parse_while_stmt(mut self) -> Stmt {
+        self.advance(); // while
+        let cond = self.parse_expression();
+        let body = self.parse_block();
+        return Stmt.While(cond, body);
+    }
+
+    fn parse_for_stmt(mut self) -> Stmt {
+        self.advance(); // for
+
+        // Check for C-style: for var i = ...; ...; ...
+        if self.current().kind == TokenKind.Var or self.current().kind == TokenKind.Let {
+            let init = self.parse_statement();
+            let cond = self.parse_expression();
+            self.expect(TokenKind.Semicolon);
+            let step = self.parse_statement();
+            let body = self.parse_block();
+            let init_ptr = mem.alloc[Stmt](1);
+            init_ptr.* = init;
+            let step_ptr = mem.alloc[Stmt](1);
+            step_ptr.* = step;
+            return Stmt.For(ForKind.CStyle(init_ptr, cond, step_ptr), body);
+        }
+
+        // Iterator: for x in expr
+        let name = self.expect(TokenKind.Identifier).text;
+        self.expect(TokenKind.In);
+        let iter_expr = self.parse_expression();
+        let body = self.parse_block();
+        return Stmt.For(ForKind.Iterator(name, iter_expr), body);
+    }
+
+    fn parse_loop_stmt(mut self) -> Stmt {
+        self.advance(); // loop
+        let body = self.parse_block();
+        return Stmt.Loop(body);
+    }
+
+    // ---- Expression parsing (precedence climbing) ----
+
+    fn parse_expression(mut self) -> *Expr {
+        return self.parse_or_expr();
+    }
+
+    fn parse_or_expr(mut self) -> *Expr {
+        var left = self.parse_and_expr();
+        while self.current().kind == TokenKind.Or {
+            self.advance();
+            let right = self.parse_and_expr();
+            let node = mem.alloc[Expr](1);
+            node.* = Expr.Binary(BinOp.Or, left, right);
+            left = node;
+        }
+        return left;
+    }
+
+    fn parse_and_expr(mut self) -> *Expr {
+        var left = self.parse_comparison();
+        while self.current().kind == TokenKind.And {
+            self.advance();
+            let right = self.parse_comparison();
+            let node = mem.alloc[Expr](1);
+            node.* = Expr.Binary(BinOp.And, left, right);
+            left = node;
+        }
+        return left;
+    }
+
+    fn parse_comparison(mut self) -> *Expr {
+        var left = self.parse_bitor_expr();
+        let kind = self.current().kind;
+        if kind == TokenKind.Eq or kind == TokenKind.Ne or
+           kind == TokenKind.Lt or kind == TokenKind.Gt or
+           kind == TokenKind.Le or kind == TokenKind.Ge {
+            let op = self.parse_cmp_op();
+            self.advance();
+            let right = self.parse_bitor_expr();
+            let node = mem.alloc[Expr](1);
+            node.* = Expr.Binary(op, left, right);
+            return node;
+        }
+        return left;
+    }
+
+    fn parse_cmp_op(self) -> BinOp {
+        match self.current().kind {
+            TokenKind.Eq => return BinOp.Eq,
+            TokenKind.Ne => return BinOp.Ne,
+            TokenKind.Lt => return BinOp.Lt,
+            TokenKind.Gt => return BinOp.Gt,
+            TokenKind.Le => return BinOp.Le,
+            TokenKind.Ge => return BinOp.Ge,
+            _ => return BinOp.Eq,
+        }
+    }
+
+    fn parse_bitor_expr(mut self) -> *Expr {
+        var left = self.parse_bitxor_expr();
+        while self.current().kind == TokenKind.Pipe {
+            self.advance();
+            let right = self.parse_bitxor_expr();
+            let node = mem.alloc[Expr](1);
+            node.* = Expr.Binary(BinOp.BitOr, left, right);
+            left = node;
+        }
+        return left;
+    }
+
+    fn parse_bitxor_expr(mut self) -> *Expr {
+        var left = self.parse_bitand_expr();
+        while self.current().kind == TokenKind.Caret {
+            self.advance();
+            let right = self.parse_bitand_expr();
+            let node = mem.alloc[Expr](1);
+            node.* = Expr.Binary(BinOp.BitXor, left, right);
+            left = node;
+        }
+        return left;
+    }
+
+    fn parse_bitand_expr(mut self) -> *Expr {
+        var left = self.parse_shift_expr();
+        while self.current().kind == TokenKind.Amp {
+            self.advance();
+            let right = self.parse_shift_expr();
+            let node = mem.alloc[Expr](1);
+            node.* = Expr.Binary(BinOp.BitAnd, left, right);
+            left = node;
+        }
+        return left;
+    }
+
+    fn parse_shift_expr(mut self) -> *Expr {
+        var left = self.parse_additive();
+        while self.current().kind == TokenKind.Shl or self.current().kind == TokenKind.Shr {
+            let op = if self.current().kind == TokenKind.Shl { BinOp.Shl } else { BinOp.Shr };
+            self.advance();
+            let right = self.parse_additive();
+            let node = mem.alloc[Expr](1);
+            node.* = Expr.Binary(op, left, right);
+            left = node;
+        }
+        return left;
+    }
+
+    fn parse_additive(mut self) -> *Expr {
+        var left = self.parse_multiplicative();
+        while self.current().kind == TokenKind.Plus or self.current().kind == TokenKind.Minus {
+            let op = if self.current().kind == TokenKind.Plus { BinOp.Add } else { BinOp.Sub };
+            self.advance();
+            let right = self.parse_multiplicative();
+            let node = mem.alloc[Expr](1);
+            node.* = Expr.Binary(op, left, right);
+            left = node;
+        }
+        return left;
+    }
+
+    fn parse_multiplicative(mut self) -> *Expr {
+        var left = self.parse_unary();
+        while self.current().kind == TokenKind.Star or
+              self.current().kind == TokenKind.Slash or
+              self.current().kind == TokenKind.Percent {
+            var op: BinOp;
+            match self.current().kind {
+                TokenKind.Star => { op = BinOp.Mul; },
+                TokenKind.Slash => { op = BinOp.Div; },
+                _ => { op = BinOp.Mod; },
+            }
+            self.advance();
+            let right = self.parse_unary();
+            let node = mem.alloc[Expr](1);
+            node.* = Expr.Binary(op, left, right);
+            left = node;
+        }
+        return left;
+    }
+
+    fn parse_unary(mut self) -> *Expr {
+        match self.current().kind {
+            TokenKind.Minus => {
+                self.advance();
+                let operand = self.parse_unary();
+                let node = mem.alloc[Expr](1);
+                node.* = Expr.Unary(UnaryOp.Neg, operand);
+                return node;
+            },
+            TokenKind.Not or TokenKind.Bang => {
+                self.advance();
+                let operand = self.parse_unary();
+                let node = mem.alloc[Expr](1);
+                node.* = Expr.Unary(UnaryOp.Not, operand);
+                return node;
+            },
+            TokenKind.Tilde => {
+                self.advance();
+                let operand = self.parse_unary();
+                let node = mem.alloc[Expr](1);
+                node.* = Expr.Unary(UnaryOp.BitNot, operand);
+                return node;
+            },
+            TokenKind.Amp => {
+                self.advance();
+                let is_mut = self.match_token(TokenKind.Mut);
+                let operand = self.parse_unary();
+                let node = mem.alloc[Expr](1);
+                node.* = Expr.AddrOf(is_mut, operand);
+                return node;
+            },
+            _ => return self.parse_postfix(),
+        }
+    }
+
+    fn parse_postfix(mut self) -> *Expr {
+        var expr = self.parse_primary();
+
+        loop {
+            match self.current().kind {
+                TokenKind.LParen => {
+                    // Function call
+                    self.advance();
+                    let args = self.parse_arg_list();
+                    self.expect(TokenKind.RParen);
+                    let node = mem.alloc[Expr](1);
+                    node.* = Expr.Call(expr, args);
+                    expr = node;
+                },
+                TokenKind.LBracket => {
+                    // Indexing
+                    self.advance();
+                    let index = self.parse_expression();
+                    self.expect(TokenKind.RBracket);
+                    let node = mem.alloc[Expr](1);
+                    node.* = Expr.Index(expr, index);
+                    expr = node;
+                },
+                TokenKind.Dot => {
+                    // Field access
+                    self.advance();
+                    if self.current().kind == TokenKind.Star {
+                        // Dereference: expr.*
+                        self.advance();
+                        let node = mem.alloc[Expr](1);
+                        node.* = Expr.Deref(expr);
+                        expr = node;
+                    } else {
+                        let field = self.expect(TokenKind.Identifier).text;
+                        let node = mem.alloc[Expr](1);
+                        node.* = Expr.Field(expr, field);
+                        expr = node;
+                    }
+                },
+                _ => break,
+            }
+        }
+
+        return expr;
+    }
+
+    fn parse_primary(mut self) -> *Expr {
+        let node = mem.alloc[Expr](1);
+
+        match self.current().kind {
+            TokenKind.IntLiteral => {
+                let tok = self.advance();
+                node.* = Expr.IntLiteral(tok.int_value);
+            },
+            TokenKind.FloatLiteral => {
+                let tok = self.advance();
+                node.* = Expr.FloatLiteral(tok.float_value);
+            },
+            TokenKind.True => {
+                self.advance();
+                node.* = Expr.BoolLiteral(true);
+            },
+            TokenKind.False => {
+                self.advance();
+                node.* = Expr.BoolLiteral(false);
+            },
+            TokenKind.StringLiteral => {
+                let tok = self.advance();
+                node.* = Expr.StringLiteral(tok.text);
+            },
+            TokenKind.CharLiteral => {
+                let tok = self.advance();
+                node.* = Expr.CharLiteral(@as(u8, tok.int_value));
+            },
+            TokenKind.Identifier => {
+                let tok = self.advance();
+                node.* = Expr.Identifier(tok.text);
+            },
+            TokenKind.LParen => {
+                self.advance();
+                let inner = self.parse_expression();
+                self.expect(TokenKind.RParen);
+                return inner;
+            },
+            TokenKind.At => {
+                // Built-in function: @sizeof, @as, etc.
+                self.advance();
+                let name = self.expect(TokenKind.Identifier).text;
+                self.expect(TokenKind.LParen);
+                let args = self.parse_arg_list();
+                self.expect(TokenKind.RParen);
+                let call_target = mem.alloc[Expr](1);
+                call_target.* = Expr.Identifier(str.concat("@", name));
+                node.* = Expr.Call(call_target, args);
+            },
+            _ => {
+                self.error("expected expression");
+                node.* = Expr.IntLiteral(0);
+                self.advance();
+            },
+        }
+
+        return node;
+    }
+
+    fn parse_arg_list(mut self) -> *[]Expr {
+        var args = mem.alloc[Expr](16);
+        var count: u32 = 0;
+
+        while self.current().kind != TokenKind.RParen and not self.at_end() {
+            let expr = self.parse_expression();
+            args[count] = expr.*;
+            count = count + 1;
+            if not self.match_token(TokenKind.Comma) {
+                break;
+            }
+        }
+
+        return args[0..count];
+    }
+
+    // ---- Struct/Enum/Trait parsing ----
+
+    fn parse_struct(mut self, is_pub: bool, attrs: *[]Attribute) {
+        self.expect(TokenKind.Struct);
+        let name = self.expect(TokenKind.Identifier).text;
+        self.expect(TokenKind.LBrace);
+
+        var fields = mem.alloc[StructField](32);
+        var count: u32 = 0;
+
+        while self.current().kind != TokenKind.RBrace and not self.at_end() {
+            let field_pub = self.match_token(TokenKind.Pub);
+            let field_name = self.expect(TokenKind.Identifier).text;
+            self.expect(TokenKind.Colon);
+            let field_type = self.parse_type();
+
+            fields[count] = StructField {
+                name: field_name,
+                typ: field_type,
+                is_public: field_pub,
+            };
+            count = count + 1;
+
+            self.match_token(TokenKind.Comma);
+        }
+
+        self.expect(TokenKind.RBrace);
+
+        self.add_item(TopLevel.Struct(StructDecl {
+            name: name,
+            fields: fields[0..count],
+            is_public: is_pub,
+            attributes: attrs,
+        }));
+    }
+
+    fn parse_enum(mut self, is_pub: bool) {
+        self.expect(TokenKind.Enum);
+        let name = self.expect(TokenKind.Identifier).text;
+        self.expect(TokenKind.LBrace);
+
+        var variants = mem.alloc[EnumVariant](32);
+        var count: u32 = 0;
+
+        while self.current().kind != TokenKind.RBrace and not self.at_end() {
+            let var_name = self.expect(TokenKind.Identifier).text;
+
+            var fields: *[]TypeExpr = null;
+            if self.match_token(TokenKind.LParen) {
+                var field_types = mem.alloc[TypeExpr](8);
+                var fcount: u32 = 0;
+                while self.current().kind != TokenKind.RParen {
+                    let ft = self.parse_type();
+                    field_types[fcount] = ft.*;
+                    fcount = fcount + 1;
+                    if not self.match_token(TokenKind.Comma) { break; }
+                }
+                self.expect(TokenKind.RParen);
+                fields = field_types[0..fcount];
+            }
+
+            variants[count] = EnumVariant {
+                name: var_name,
+                fields: fields,
+                value: null,
+            };
+            count = count + 1;
+
+            self.match_token(TokenKind.Comma);
+        }
+
+        self.expect(TokenKind.RBrace);
+
+        self.add_item(TopLevel.Enum(EnumDecl {
+            name: name,
+            variants: variants[0..count],
+            is_public: is_pub,
+        }));
+    }
+
+    fn parse_trait(mut self, is_pub: bool) {
+        self.expect(TokenKind.Trait);
+        let name = self.expect(TokenKind.Identifier).text;
+        self.expect(TokenKind.LBrace);
+
+        var methods = mem.alloc[FnDecl](16);
+        var count: u32 = 0;
+
+        while self.current().kind != TokenKind.RBrace and not self.at_end() {
+            self.expect(TokenKind.Fn);
+            let method_name = self.expect(TokenKind.Identifier).text;
+            self.expect(TokenKind.LParen);
+            let params = self.parse_param_list();
+            self.expect(TokenKind.RParen);
+
+            var ret_type = mem.alloc[TypeExpr](1);
+            ret_type.* = TypeExpr.Void;
+            if self.match_token(TokenKind.Arrow) {
+                ret_type = self.parse_type();
+            }
+
+            // Optional body
+            var body: *Block = null;
+            if self.current().kind == TokenKind.LBrace {
+                body = self.parse_block();
+            } else {
+                self.expect(TokenKind.Semicolon);
+            }
+
+            methods[count] = FnDecl {
+                name: method_name,
+                params: params,
+                return_type: ret_type,
+                body: body,
+                is_public: true,
+                is_extern: false,
+                attributes: null,
+            };
+            count = count + 1;
+        }
+
+        self.expect(TokenKind.RBrace);
+
+        self.add_item(TopLevel.Trait(TraitDecl {
+            name: name,
+            methods: methods[0..count],
+            is_public: is_pub,
+        }));
+    }
+
+    fn parse_impl(mut self) {
+        self.expect(TokenKind.Impl);
+        let target = self.expect(TokenKind.Identifier).text;
+
+        // Check for trait impl: impl Trait for Type
+        var trait_name: []u8 = "";
+        if self.match_token(TokenKind.For) {
+            trait_name = target;
+            // target is actually the type
+            // (simplified — swap)
+        }
+
+        self.expect(TokenKind.LBrace);
+
+        var methods = mem.alloc[FnDecl](16);
+        var count: u32 = 0;
+
+        while self.current().kind != TokenKind.RBrace and not self.at_end() {
+            let is_pub = self.match_token(TokenKind.Pub);
+            let attrs = self.parse_attributes();
+            self.expect(TokenKind.Fn);
+            let name = self.expect(TokenKind.Identifier).text;
+            self.expect(TokenKind.LParen);
+            let params = self.parse_param_list();
+            self.expect(TokenKind.RParen);
+
+            var ret_type = mem.alloc[TypeExpr](1);
+            ret_type.* = TypeExpr.Void;
+            if self.match_token(TokenKind.Arrow) {
+                ret_type = self.parse_type();
+            }
+
+            let body = self.parse_block();
+
+            methods[count] = FnDecl {
+                name: name,
+                params: params,
+                return_type: ret_type,
+                body: body,
+                is_public: is_pub,
+                is_extern: false,
+                attributes: attrs,
+            };
+            count = count + 1;
+        }
+
+        self.expect(TokenKind.RBrace);
+
+        self.add_item(TopLevel.Impl(ImplBlock {
+            target_type: target,
+            trait_name: trait_name,
+            methods: methods[0..count],
+        }));
+    }
+
+    fn parse_use(mut self) {
+        self.expect(TokenKind.Use);
+        var path = mem.alloc[[]u8](8);
+        var count: u32 = 0;
+
+        path[count] = self.expect(TokenKind.Identifier).text;
+        count = count + 1;
+
+        while self.match_token(TokenKind.Dot) {
+            path[count] = self.expect(TokenKind.Identifier).text;
+            count = count + 1;
+        }
+
+        self.expect(TokenKind.Semicolon);
+        self.add_item(TopLevel.Use(UseDecl { path: path[0..count] }));
+    }
+
+    fn parse_module(mut self) {
+        self.expect(TokenKind.Mod);
+        var path = mem.alloc[[]u8](8);
+        var count: u32 = 0;
+
+        path[count] = self.expect(TokenKind.Identifier).text;
+        count = count + 1;
+
+        while self.match_token(TokenKind.Dot) {
+            path[count] = self.expect(TokenKind.Identifier).text;
+            count = count + 1;
+        }
+
+        self.expect(TokenKind.Semicolon);
+        self.add_item(TopLevel.Module(ModDecl { path: path[0..count] }));
+    }
+
+    fn parse_const(mut self, is_pub: bool) {
+        self.advance(); // const
+        let name = self.expect(TokenKind.Identifier).text;
+        self.expect(TokenKind.Colon);
+        let typ = self.parse_type();
+        self.expect(TokenKind.Assign);
+        let value = self.parse_expression();
+        self.expect(TokenKind.Semicolon);
+
+        self.add_item(TopLevel.Const(VarDecl {
+            name: name,
+            typ: typ,
+            value: value,
+            is_mutable: false,
+            is_public: is_pub,
+        }));
+    }
+
+    fn parse_type_alias(mut self, is_pub: bool) {
+        self.advance(); // type
+        let name = self.expect(TokenKind.Identifier).text;
+        self.expect(TokenKind.Assign);
+        let typ = self.parse_type();
+        self.expect(TokenKind.Semicolon);
+        self.add_item(TopLevel.TypeAlias(name, typ));
+    }
+
+    fn parse_extern(mut self, is_pub: bool) {
+        self.advance(); // extern
+        // extern fn name(...)
+        if self.current().kind == TokenKind.Fn {
+            let attrs = self.parse_attributes();
+            self.parse_function(is_pub, attrs);
+            // Mark the last added function as extern
+        }
+    }
+
+    fn parse_attributes(mut self) -> *[]Attribute {
+        var attrs = mem.alloc[Attribute](8);
+        var count: u32 = 0;
+
+        while self.current().kind == TokenKind.At {
+            self.advance();
+            self.expect(TokenKind.LBracket);
+            let name = self.expect(TokenKind.Identifier).text;
+
+            var args: *[][]u8 = null;
+            if self.match_token(TokenKind.LParen) {
+                var arg_list = mem.alloc[[]u8](4);
+                var acount: u32 = 0;
+                while self.current().kind != TokenKind.RParen {
+                    let arg = self.advance().text;
+                    arg_list[acount] = arg;
+                    acount = acount + 1;
+                    self.match_token(TokenKind.Comma);
+                }
+                self.expect(TokenKind.RParen);
+                args = arg_list[0..acount];
+            }
+
+            self.expect(TokenKind.RBracket);
+
+            attrs[count] = Attribute { name: name, args: args };
+            count = count + 1;
+        }
+
+        if count == 0 { return null; }
+        return attrs[0..count];
+    }
+
+    fn add_item(mut self, item: TopLevel) {
+        if self.item_count >= self.item_capacity {
+            let new_cap = self.item_capacity * 2;
+            self.items = mem.realloc[TopLevel](self.items, new_cap);
+            self.item_capacity = new_cap;
+        }
+        self.items[self.item_count] = item;
+        self.item_count = self.item_count + 1;
+    }
+}

@@ -1,0 +1,547 @@
+// ============================================================================
+// tnC Compiler — Semantic Analyzer
+// ============================================================================
+// Type checking, name resolution, and semantic validation.
+
+mod compiler.sema;
+
+use std.mem;
+use std.io;
+use std.str;
+use compiler.parser.{Program, TopLevel, FnDecl, StructDecl, EnumDecl,
+                       TypeExpr, Expr, Stmt, Block, BinOp, UnaryOp};
+
+// ============================================================================
+// Type System
+// ============================================================================
+
+pub enum Type {
+    Void,
+    Bool,
+    I8, I16, I32, I64,
+    U8, U16, U32, U64,
+    F32, F64,
+    ISize, USize,
+    Char,
+    Pointer(bool, *Type),           // mutable, inner
+    Array(u64, *Type),
+    Slice(bool, *Type),
+    Struct([]u8, *[]StructFieldType),
+    Enum([]u8, *[]EnumVariantType),
+    Function(*[]Type, *Type),
+    Never,                          // for diverging functions
+    Error,                          // type error sentinel
+}
+
+pub struct StructFieldType {
+    name: []u8,
+    typ: *Type,
+    offset: u32,                    // byte offset in struct
+}
+
+pub struct EnumVariantType {
+    name: []u8,
+    tag: u32,
+    fields: *[]Type,
+}
+
+// ============================================================================
+// Symbol Table
+// ============================================================================
+
+pub struct Symbol {
+    name: []u8,
+    typ: *Type,
+    is_mutable: bool,
+    is_public: bool,
+    scope_depth: u32,
+    stack_offset: i32,              // for local variables
+}
+
+pub struct Scope {
+    symbols: *mut Symbol,
+    count: u32,
+    capacity: u32,
+    parent: *Scope,
+    depth: u32,
+}
+
+impl Scope {
+    pub fn new(parent: *Scope) -> *Scope {
+        let s = mem.alloc[Scope](1);
+        s.* = Scope {
+            symbols: mem.alloc[Symbol](32),
+            count: 0,
+            capacity: 32,
+            parent: parent,
+            depth: if parent != null { parent.depth + 1 } else { 0 },
+        };
+        return s;
+    }
+
+    pub fn define(mut self, name: []u8, typ: *Type, is_mutable: bool) -> bool {
+        // Check for redefinition in current scope
+        for var i: u32 = 0; i < self.count; i = i + 1 {
+            if str.eq(self.symbols[i].name, name) {
+                return false; // already defined
+            }
+        }
+
+        if self.count >= self.capacity {
+            self.capacity = self.capacity * 2;
+            self.symbols = mem.realloc[Symbol](self.symbols, self.capacity);
+        }
+
+        self.symbols[self.count] = Symbol {
+            name: name,
+            typ: typ,
+            is_mutable: is_mutable,
+            is_public: false,
+            scope_depth: self.depth,
+            stack_offset: 0,
+        };
+        self.count = self.count + 1;
+        return true;
+    }
+
+    pub fn lookup(self, name: []u8) -> *Symbol {
+        for var i: u32 = 0; i < self.count; i = i + 1 {
+            if str.eq(self.symbols[i].name, name) {
+                return &self.symbols[i];
+            }
+        }
+        if self.parent != null {
+            return self.parent.lookup(name);
+        }
+        return null;
+    }
+}
+
+// ============================================================================
+// Analyzer
+// ============================================================================
+
+pub struct AnalyzerError {
+    message: []u8,
+    line: u32,
+    col: u32,
+}
+
+pub struct Analyzer {
+    global_scope: *Scope,
+    current_scope: *Scope,
+    type_table: *mut Type,
+    type_count: u32,
+    errors: *mut AnalyzerError,
+    error_count: u32,
+    current_fn_return: *Type,
+}
+
+impl Analyzer {
+    pub fn new() -> Analyzer {
+        let global = Scope.new(null);
+        return Analyzer {
+            global_scope: global,
+            current_scope: global,
+            type_table: mem.alloc[Type](256),
+            type_count: 0,
+            errors: mem.alloc[AnalyzerError](64),
+            error_count: 0,
+            current_fn_return: null,
+        };
+    }
+
+    pub fn analyze(mut self, program: Program) -> Program {
+        // First pass: register all type declarations
+        for var i: u32 = 0; i < program.item_count; i = i + 1 {
+            match program.items[i] {
+                TopLevel.Struct(decl) => self.register_struct(decl),
+                TopLevel.Enum(decl) => self.register_enum(decl),
+                TopLevel.Function(decl) => self.register_function(decl),
+                _ => {},
+            }
+        }
+
+        // Second pass: type-check function bodies
+        for var i: u32 = 0; i < program.item_count; i = i + 1 {
+            match program.items[i] {
+                TopLevel.Function(decl) => self.check_function(decl),
+                TopLevel.Impl(impl_block) => {
+                    for var j: u32 = 0; j < impl_block.methods.len; j = j + 1 {
+                        self.check_function(impl_block.methods[j]);
+                    }
+                },
+                _ => {},
+            }
+        }
+
+        return program;
+    }
+
+    fn register_struct(mut self, decl: StructDecl) {
+        let typ = mem.alloc[Type](1);
+        var fields = mem.alloc[StructFieldType](decl.fields.len);
+        var offset: u32 = 0;
+
+        for var i: u32 = 0; i < decl.fields.len; i = i + 1 {
+            let field_type = self.resolve_type(decl.fields[i].typ);
+            fields[i] = StructFieldType {
+                name: decl.fields[i].name,
+                typ: field_type,
+                offset: offset,
+            };
+            offset = offset + self.type_size(field_type);
+        }
+
+        typ.* = Type.Struct(decl.name, fields);
+        self.global_scope.define(decl.name, typ, false);
+    }
+
+    fn register_enum(mut self, decl: EnumDecl) {
+        let typ = mem.alloc[Type](1);
+        var variants = mem.alloc[EnumVariantType](decl.variants.len);
+
+        for var i: u32 = 0; i < decl.variants.len; i = i + 1 {
+            var fields: *[]Type = null;
+            if decl.variants[i].fields != null {
+                fields = mem.alloc[Type](decl.variants[i].fields.len);
+                for var j: u32 = 0; j < decl.variants[i].fields.len; j = j + 1 {
+                    let ft = self.resolve_type_expr(&decl.variants[i].fields[j]);
+                    fields[j] = ft.*;
+                }
+            }
+            variants[i] = EnumVariantType {
+                name: decl.variants[i].name,
+                tag: i,
+                fields: fields,
+            };
+        }
+
+        typ.* = Type.Enum(decl.name, variants);
+        self.global_scope.define(decl.name, typ, false);
+    }
+
+    fn register_function(mut self, decl: FnDecl) {
+        var param_types = mem.alloc[Type](decl.params.len);
+        for var i: u32 = 0; i < decl.params.len; i = i + 1 {
+            let pt = self.resolve_type(decl.params[i].typ);
+            param_types[i] = pt.*;
+        }
+        let ret_type = self.resolve_type(decl.return_type);
+
+        let fn_type = mem.alloc[Type](1);
+        fn_type.* = Type.Function(param_types, ret_type);
+        self.global_scope.define(decl.name, fn_type, false);
+    }
+
+    fn check_function(mut self, decl: FnDecl) {
+        let fn_scope = Scope.new(self.current_scope);
+        self.current_scope = fn_scope;
+
+        // Register parameters
+        for var i: u32 = 0; i < decl.params.len; i = i + 1 {
+            let param = decl.params[i];
+            let typ = self.resolve_type(param.typ);
+            fn_scope.define(param.name, typ, param.is_mutable);
+        }
+
+        self.current_fn_return = self.resolve_type(decl.return_type);
+
+        // Check body
+        if decl.body != null {
+            self.check_block(decl.body);
+        }
+
+        self.current_scope = self.global_scope;
+    }
+
+    fn check_block(mut self, block: *Block) {
+        let block_scope = Scope.new(self.current_scope);
+        self.current_scope = block_scope;
+
+        for var i: u32 = 0; i < block.stmts.len; i = i + 1 {
+            self.check_stmt(&block.stmts[i]);
+        }
+
+        self.current_scope = block_scope.parent;
+    }
+
+    fn check_stmt(mut self, stmt: *Stmt) {
+        match stmt.* {
+            Stmt.VarDecl(decl) => {
+                var typ: *Type;
+                if decl.value != null {
+                    typ = self.infer_type(decl.value);
+                } else if decl.typ != null {
+                    typ = self.resolve_type(decl.typ);
+                } else {
+                    self.add_error("variable needs either a type or initializer");
+                    typ = mem.alloc[Type](1);
+                    typ.* = Type.Error;
+                }
+                self.current_scope.define(decl.name, typ, decl.is_mutable);
+            },
+            Stmt.Return(value) => {
+                if value != null {
+                    let val_type = self.infer_type(value);
+                    // TODO: check compatibility with current_fn_return
+                }
+            },
+            Stmt.If(cond, then_block, else_stmt) => {
+                let cond_type = self.infer_type(cond);
+                // Condition must be bool
+                self.check_block(then_block);
+                if else_stmt != null {
+                    self.check_stmt(else_stmt);
+                }
+            },
+            Stmt.While(cond, body) => {
+                let cond_type = self.infer_type(cond);
+                self.check_block(body);
+            },
+            Stmt.Loop(body) => {
+                self.check_block(body);
+            },
+            Stmt.Block(block) => {
+                self.check_block(block);
+            },
+            Stmt.ExprStmt(expr) => {
+                self.infer_type(expr);
+            },
+            Stmt.Assign(target, value) => {
+                let target_type = self.infer_type(target);
+                let value_type = self.infer_type(value);
+                // TODO: check types are compatible
+                // TODO: check target is mutable
+            },
+            _ => {},
+        }
+    }
+
+    fn infer_type(mut self, expr: *Expr) -> *Type {
+        let typ = mem.alloc[Type](1);
+
+        match expr.* {
+            Expr.IntLiteral(_) => { typ.* = Type.I32; },
+            Expr.FloatLiteral(_) => { typ.* = Type.F64; },
+            Expr.BoolLiteral(_) => { typ.* = Type.Bool; },
+            Expr.StringLiteral(_) => {
+                let inner = mem.alloc[Type](1);
+                inner.* = Type.U8;
+                typ.* = Type.Slice(false, inner);
+            },
+            Expr.CharLiteral(_) => { typ.* = Type.Char; },
+            Expr.Identifier(name) => {
+                let sym = self.current_scope.lookup(name);
+                if sym != null {
+                    return sym.typ;
+                }
+                self.add_error("undefined identifier");
+                typ.* = Type.Error;
+            },
+            Expr.Binary(op, left, right) => {
+                let left_type = self.infer_type(left);
+                let right_type = self.infer_type(right);
+                match op {
+                    BinOp.Eq, BinOp.Ne, BinOp.Lt, BinOp.Gt,
+                    BinOp.Le, BinOp.Ge, BinOp.And, BinOp.Or => {
+                        typ.* = Type.Bool;
+                    },
+                    _ => {
+                        return left_type; // simplified
+                    },
+                }
+            },
+            Expr.Unary(op, operand) => {
+                return self.infer_type(operand);
+            },
+            Expr.Call(target, args) => {
+                let target_type = self.infer_type(target);
+                match target_type.* {
+                    Type.Function(_, ret) => return ret,
+                    _ => {
+                        typ.* = Type.Error;
+                    },
+                }
+            },
+            // Stack builtins: @frame_address, @return_address, @stack_pointer,
+            //                  @stack_alloc, @stack_save, @stack_restore
+            // These are recognized during lowering and produce u64 (pointer-sized values)
+            Expr.Builtin(name, args) => {
+                if str.eq(name, "frame_address") {
+                    // @frame_address(level: u32) -> usize
+                    if args.len != 1 {
+                        self.add_error("@frame_address expects 1 argument (level)");
+                    }
+                    typ.* = Type.USize;
+                } else if str.eq(name, "return_address") {
+                    // @return_address(level: u32) -> usize
+                    if args.len != 1 {
+                        self.add_error("@return_address expects 1 argument (level)");
+                    }
+                    typ.* = Type.USize;
+                } else if str.eq(name, "stack_pointer") {
+                    // @stack_pointer() -> usize
+                    if args.len != 0 {
+                        self.add_error("@stack_pointer expects 0 arguments");
+                    }
+                    typ.* = Type.USize;
+                } else if str.eq(name, "stack_alloc") {
+                    // @stack_alloc(size: usize) -> *mut u8
+                    if args.len != 1 {
+                        self.add_error("@stack_alloc expects 1 argument (size)");
+                    }
+                    let inner = mem.alloc[Type](1);
+                    inner.* = Type.U8;
+                    typ.* = Type.Pointer(true, inner);
+                } else if str.eq(name, "stack_save") {
+                    // @stack_save() -> usize (opaque token)
+                    if args.len != 0 {
+                        self.add_error("@stack_save expects 0 arguments");
+                    }
+                    typ.* = Type.USize;
+                } else if str.eq(name, "stack_restore") {
+                    // @stack_restore(token: usize) -> void
+                    if args.len != 1 {
+                        self.add_error("@stack_restore expects 1 argument (token)");
+                    }
+                    typ.* = Type.Void;
+                } else if str.eq(name, "sizeof") {
+                    typ.* = Type.USize;
+                } else if str.eq(name, "alignof") {
+                    typ.* = Type.USize;
+                } else if str.eq(name, "as") {
+                    // @as(T, expr) — type cast; result type is T
+                    if args.len >= 1 {
+                        return self.resolve_type_expr(&args[0]);
+                    }
+                    typ.* = Type.Error;
+                } else if str.eq(name, "bitcast") {
+                    if args.len >= 1 {
+                        return self.resolve_type_expr(&args[0]);
+                    }
+                    typ.* = Type.Error;
+                } else {
+                    self.add_error("unknown builtin function");
+                    typ.* = Type.Error;
+                }
+            },
+            Expr.AddrOf(is_mut, inner) => {
+                let inner_type = self.infer_type(inner);
+                typ.* = Type.Pointer(is_mut, inner_type);
+            },
+            Expr.Deref(inner) => {
+                let inner_type = self.infer_type(inner);
+                match inner_type.* {
+                    Type.Pointer(_, pointee) => return pointee,
+                    _ => {
+                        self.add_error("cannot dereference non-pointer type");
+                        typ.* = Type.Error;
+                    },
+                }
+            },
+            _ => { typ.* = Type.Void; },
+        }
+
+        return typ;
+    }
+
+    fn resolve_type(mut self, type_expr: *TypeExpr) -> *Type {
+        if type_expr == null {
+            let t = mem.alloc[Type](1);
+            t.* = Type.Void;
+            return t;
+        }
+        return self.resolve_type_expr(type_expr);
+    }
+
+    fn resolve_type_expr(mut self, type_expr: *TypeExpr) -> *Type {
+        let typ = mem.alloc[Type](1);
+
+        match type_expr.* {
+            TypeExpr.Void => { typ.* = Type.Void; },
+            TypeExpr.Named(name) => {
+                if str.eq(name, "void") { typ.* = Type.Void; }
+                else if str.eq(name, "bool") { typ.* = Type.Bool; }
+                else if str.eq(name, "i8")   { typ.* = Type.I8; }
+                else if str.eq(name, "i16")  { typ.* = Type.I16; }
+                else if str.eq(name, "i32")  { typ.* = Type.I32; }
+                else if str.eq(name, "i64")  { typ.* = Type.I64; }
+                else if str.eq(name, "u8")   { typ.* = Type.U8; }
+                else if str.eq(name, "u16")  { typ.* = Type.U16; }
+                else if str.eq(name, "u32")  { typ.* = Type.U32; }
+                else if str.eq(name, "u64")  { typ.* = Type.U64; }
+                else if str.eq(name, "f32")  { typ.* = Type.F32; }
+                else if str.eq(name, "f64")  { typ.* = Type.F64; }
+                else if str.eq(name, "isize") { typ.* = Type.ISize; }
+                else if str.eq(name, "usize") { typ.* = Type.USize; }
+                else if str.eq(name, "char")  { typ.* = Type.Char; }
+                else {
+                    // Look up user-defined type
+                    let sym = self.global_scope.lookup(name);
+                    if sym != null { return sym.typ; }
+                    self.add_error("unknown type");
+                    typ.* = Type.Error;
+                }
+            },
+            TypeExpr.Pointer(is_mut, inner) => {
+                let inner_type = self.resolve_type_expr(inner);
+                typ.* = Type.Pointer(is_mut, inner_type);
+            },
+            TypeExpr.Array(size, inner) => {
+                let inner_type = self.resolve_type_expr(inner);
+                typ.* = Type.Array(size, inner_type);
+            },
+            TypeExpr.Slice(is_mut, inner) => {
+                let inner_type = self.resolve_type_expr(inner);
+                typ.* = Type.Slice(is_mut, inner_type);
+            },
+            TypeExpr.Function(params, ret) => {
+                var param_types = mem.alloc[Type](params.len);
+                for var i: u32 = 0; i < params.len; i = i + 1 {
+                    let pt = self.resolve_type_expr(&params[i]);
+                    param_types[i] = pt.*;
+                }
+                let ret_type = self.resolve_type_expr(ret);
+                typ.* = Type.Function(param_types, ret_type);
+            },
+        }
+
+        return typ;
+    }
+
+    fn type_size(self, typ: *Type) -> u32 {
+        match typ.* {
+            Type.Void => return 0,
+            Type.Bool, Type.I8, Type.U8 => return 1,
+            Type.I16, Type.U16 => return 2,
+            Type.I32, Type.U32, Type.F32, Type.Char => return 4,
+            Type.I64, Type.U64, Type.F64, Type.ISize, Type.USize => return 8,
+            Type.Pointer(_, _) => return 8,
+            Type.Slice(_, _) => return 16,  // ptr + len
+            Type.Array(size, inner) => return @as(u32, size) * self.type_size(inner),
+            _ => return 8,
+        }
+    }
+
+    fn add_error(mut self, msg: []u8) {
+        if self.error_count < 64 {
+            self.errors[self.error_count] = AnalyzerError {
+                message: msg,
+                line: 0,
+                col: 0,
+            };
+            self.error_count = self.error_count + 1;
+        }
+    }
+
+    pub fn has_errors(self) -> bool {
+        return self.error_count > 0;
+    }
+
+    pub fn print_errors(self) {
+        for var i: u32 = 0; i < self.error_count; i = i + 1 {
+            io.eprintln("error: ", self.errors[i].message);
+        }
+    }
+}

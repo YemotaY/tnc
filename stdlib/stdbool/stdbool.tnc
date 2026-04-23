@@ -1,0 +1,18 @@
+// ============================================================================
+// tnC Standard Library — stdbool (<stdbool.h> equivalent)
+// ============================================================================
+// Boolean type. In tnC, `bool` is a built-in type with `true` and `false`.
+// This module exists for completeness / C compatibility.
+
+mod std.stdbool;
+
+// ============================================================================
+// C-compatible boolean constants
+// ============================================================================
+
+pub const bool_true: bool  = true;
+pub const bool_false: bool = false;
+
+// In C: #define true 1, #define false 0, typedef _Bool bool
+// In tnC: bool is a native type, true/false are keywords
+// This module is provided for completeness only.

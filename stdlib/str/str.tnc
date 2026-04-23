@@ -1,0 +1,403 @@
+// ============================================================================
+// tnC Standard Library — String Operations
+// ============================================================================
+// String manipulation without libc. Works with []u8 slices and *u8 C-strings.
+
+mod std.str;
+
+use std.mem;
+
+// ---- Length and comparison ----
+
+pub fn len(s: *u8) -> usize {
+    var i: usize = 0;
+    while s[i] != 0 {
+        i = i + 1;
+    }
+    return i;
+}
+
+// Convert a null-terminated C string to a tnC slice
+pub fn from_cstr(s: *u8) -> []u8 {
+    let n = len(s);
+    return s[0..n];
+}
+
+// Parse a null-terminated C string as an i64 (like atol)
+pub fn cstr_to_i64(s: *u8) -> i64 {
+    let slice = from_cstr(s);
+    let result = to_i64(slice);
+    match result {
+        Result.Ok(val) => return val,
+        Result.Err(_) => return 0,
+    }
+}
+
+// Parse a null-terminated C string as a u64 (like atoul)
+pub fn cstr_to_u64(s: *u8) -> u64 {
+    let slice = from_cstr(s);
+    let result = to_u64(slice);
+    match result {
+        Result.Ok(val) => return val,
+        Result.Err(_) => return 0,
+    }
+}
+
+pub fn eq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false; }
+    for var i: usize = 0; i < a.len; i = i + 1 {
+        if a[i] != b[i] { return false; }
+    }
+    return true;
+}
+
+pub fn eq_cstr(a: *u8, b: *u8) -> bool {
+    var i: usize = 0;
+    while a[i] != 0 and b[i] != 0 {
+        if a[i] != b[i] { return false; }
+        i = i + 1;
+    }
+    return a[i] == b[i];
+}
+
+pub fn compare(a: []u8, b: []u8) -> i32 {
+    let min_len = if a.len < b.len { a.len } else { b.len };
+    for var i: usize = 0; i < min_len; i = i + 1 {
+        if a[i] < b[i] { return -1; }
+        if a[i] > b[i] { return 1; }
+    }
+    if a.len < b.len { return -1; }
+    if a.len > b.len { return 1; }
+    return 0;
+}
+
+// ---- Search ----
+
+pub fn starts_with(s: []u8, prefix: []u8) -> bool {
+    if prefix.len > s.len { return false; }
+    for var i: usize = 0; i < prefix.len; i = i + 1 {
+        if s[i] != prefix[i] { return false; }
+    }
+    return true;
+}
+
+pub fn ends_with(s: []u8, suffix: []u8) -> bool {
+    if suffix.len > s.len { return false; }
+    let offset = s.len - suffix.len;
+    for var i: usize = 0; i < suffix.len; i = i + 1 {
+        if s[offset + i] != suffix[i] { return false; }
+    }
+    return true;
+}
+
+pub fn find(s: []u8, needle: []u8) -> i64 {
+    if needle.len == 0 { return 0; }
+    if needle.len > s.len { return -1; }
+
+    for var i: usize = 0; i <= s.len - needle.len; i = i + 1 {
+        var found = true;
+        for var j: usize = 0; j < needle.len; j = j + 1 {
+            if s[i + j] != needle[j] {
+                found = false;
+                break;
+            }
+        }
+        if found { return @as(i64, i); }
+    }
+    return -1;
+}
+
+pub fn find_byte(s: []u8, b: u8) -> i64 {
+    for var i: usize = 0; i < s.len; i = i + 1 {
+        if s[i] == b { return @as(i64, i); }
+    }
+    return -1;
+}
+
+pub fn rfind_byte(s: []u8, b: u8) -> i64 {
+    var i = s.len;
+    while i > 0 {
+        i = i - 1;
+        if s[i] == b { return @as(i64, i); }
+    }
+    return -1;
+}
+
+pub fn contains(s: []u8, needle: []u8) -> bool {
+    return find(s, needle) >= 0;
+}
+
+// ---- Substrings and slicing ----
+
+pub fn substr(s: []u8, start: usize, length: usize) -> []u8 {
+    if start >= s.len { return ""; }
+    let end = if start + length > s.len { s.len } else { start + length };
+    return s[start..end];
+}
+
+pub fn trim(s: []u8) -> []u8 {
+    var start: usize = 0;
+    while start < s.len and is_whitespace(s[start]) {
+        start = start + 1;
+    }
+    var end = s.len;
+    while end > start and is_whitespace(s[end - 1]) {
+        end = end - 1;
+    }
+    return s[start..end];
+}
+
+pub fn trim_left(s: []u8) -> []u8 {
+    var start: usize = 0;
+    while start < s.len and is_whitespace(s[start]) {
+        start = start + 1;
+    }
+    return s[start..s.len];
+}
+
+pub fn trim_right(s: []u8) -> []u8 {
+    var end = s.len;
+    while end > 0 and is_whitespace(s[end - 1]) {
+        end = end - 1;
+    }
+    return s[0..end];
+}
+
+// ---- Building / concatenation ----
+
+pub struct StringBuilder {
+    buf: *mut u8,
+    len: usize,
+    capacity: usize,
+}
+
+impl StringBuilder {
+    pub fn new() -> StringBuilder {
+        return StringBuilder {
+            buf: mem.alloc[u8](64),
+            len: 0,
+            capacity: 64,
+        };
+    }
+
+    pub fn with_capacity(cap: usize) -> StringBuilder {
+        return StringBuilder {
+            buf: mem.alloc[u8](@as(u32, cap)),
+            len: 0,
+            capacity: cap,
+        };
+    }
+
+    fn ensure_capacity(mut self, additional: usize) {
+        if self.len + additional > self.capacity {
+            var new_cap = self.capacity * 2;
+            while new_cap < self.len + additional {
+                new_cap = new_cap * 2;
+            }
+            self.buf = mem.realloc(self.buf, self.len, new_cap);
+            self.capacity = new_cap;
+        }
+    }
+
+    pub fn push(mut self, b: u8) {
+        self.ensure_capacity(1);
+        self.buf[self.len] = b;
+        self.len = self.len + 1;
+    }
+
+    pub fn push_str(mut self, s: []u8) {
+        self.ensure_capacity(s.len);
+        mem.copy(&mut self.buf[self.len], s.ptr, s.len);
+        self.len = self.len + s.len;
+    }
+
+    pub fn push_u64(mut self, val: u64) {
+        var tmp: [20]u8;
+        var pos: u32 = 0;
+        if val == 0 {
+            self.push('0');
+            return;
+        }
+        var v = val;
+        while v > 0 {
+            tmp[pos] = @as(u8, (v % 10) + '0');
+            v = v / 10;
+            pos = pos + 1;
+        }
+        while pos > 0 {
+            pos = pos - 1;
+            self.push(tmp[pos]);
+        }
+    }
+
+    pub fn push_i64(mut self, val: i64) {
+        if val < 0 {
+            self.push('-');
+            self.push_u64(@as(u64, -val));
+        } else {
+            self.push_u64(@as(u64, val));
+        }
+    }
+
+    pub fn to_str(self) -> []u8 {
+        return self.buf[0..self.len];
+    }
+
+    pub fn clear(mut self) {
+        self.len = 0;
+    }
+
+    pub fn free(mut self) {
+        mem.free(self.buf);
+        self.buf = @as(*mut u8, 0);
+        self.len = 0;
+        self.capacity = 0;
+    }
+}
+
+// ---- Conversion ----
+
+pub fn to_u64(s: []u8) -> Result[u64, void] {
+    if s.len == 0 { return Result.Err(void); }
+    var result: u64 = 0;
+    for var i: usize = 0; i < s.len; i = i + 1 {
+        if s[i] < '0' or s[i] > '9' {
+            return Result.Err(void);
+        }
+        result = result * 10 + @as(u64, s[i] - '0');
+    }
+    return Result.Ok(result);
+}
+
+pub fn to_i64(s: []u8) -> Result[i64, void] {
+    if s.len == 0 { return Result.Err(void); }
+    var neg = false;
+    var start: usize = 0;
+    if s[0] == '-' {
+        neg = true;
+        start = 1;
+    } else if s[0] == '+' {
+        start = 1;
+    }
+    let rest = s[start..s.len];
+    let val = to_u64(rest)?;
+    if neg {
+        return Result.Ok(-@as(i64, val));
+    }
+    return Result.Ok(@as(i64, val));
+}
+
+pub fn from_u64(val: u64) -> []u8 {
+    var sb = StringBuilder.new();
+    sb.push_u64(val);
+    return sb.to_str();
+}
+
+pub fn from_i64(val: i64) -> []u8 {
+    var sb = StringBuilder.new();
+    sb.push_i64(val);
+    return sb.to_str();
+}
+
+// ---- Character classification ----
+
+pub fn is_whitespace(c: u8) -> bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r';
+}
+
+pub fn is_digit(c: u8) -> bool {
+    return c >= '0' and c <= '9';
+}
+
+pub fn is_hex_digit(c: u8) -> bool {
+    return is_digit(c) or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F');
+}
+
+pub fn is_alpha(c: u8) -> bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z');
+}
+
+pub fn is_alnum(c: u8) -> bool {
+    return is_alpha(c) or is_digit(c);
+}
+
+pub fn is_upper(c: u8) -> bool {
+    return c >= 'A' and c <= 'Z';
+}
+
+pub fn is_lower(c: u8) -> bool {
+    return c >= 'a' and c <= 'z';
+}
+
+pub fn to_upper(c: u8) -> u8 {
+    if is_lower(c) { return c - 32; }
+    return c;
+}
+
+pub fn to_lower(c: u8) -> u8 {
+    if is_upper(c) { return c + 32; }
+    return c;
+}
+
+// ---- Split ----
+
+pub fn split(s: []u8, delim: u8, out: *mut []u8, max_parts: usize) -> usize {
+    var count: usize = 0;
+    var start: usize = 0;
+
+    for var i: usize = 0; i < s.len; i = i + 1 {
+        if s[i] == delim and count < max_parts - 1 {
+            out[count] = s[start..i];
+            count = count + 1;
+            start = i + 1;
+        }
+    }
+    if start <= s.len and count < max_parts {
+        out[count] = s[start..s.len];
+        count = count + 1;
+    }
+    return count;
+}
+
+// ---- Join ----
+
+pub fn join(parts: [][]u8, separator: []u8) -> []u8 {
+    var sb = StringBuilder.new();
+    for var i: usize = 0; i < parts.len; i = i + 1 {
+        if i > 0 {
+            sb.push_str(separator);
+        }
+        sb.push_str(parts[i]);
+    }
+    return sb.to_str();
+}
+
+// ---- Duplicate (heap-allocated copy) ----
+
+pub fn dup(s: []u8) -> []u8 {
+    let buf = mem.alloc[u8](@as(u32, s.len));
+    mem.copy(buf, s.ptr, s.len);
+    return buf[0..s.len];
+}
+
+// ---- Format (simplified) ----
+
+pub fn format(fmt: []u8, args: ...) -> []u8 {
+    // Simplified formatter — returns formatted string
+    var sb = StringBuilder.new();
+    var i: usize = 0;
+    var arg_idx: usize = 0;
+
+    while i < fmt.len {
+        if fmt[i] == '{' and i + 1 < fmt.len and fmt[i + 1] == '}' {
+            // Placeholder — would use trait-based formatting in full impl
+            sb.push_str("<arg>");
+            i = i + 2;
+            arg_idx = arg_idx + 1;
+        } else {
+            sb.push(fmt[i]);
+            i = i + 1;
+        }
+    }
+    return sb.to_str();
+}

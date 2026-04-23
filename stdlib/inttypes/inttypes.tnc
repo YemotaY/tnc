@@ -1,0 +1,94 @@
+// ============================================================================
+// tnC Standard Library — inttypes (<inttypes.h> equivalent)
+// ============================================================================
+// Integer type conversions and formatting. No libc.
+
+mod std.inttypes;
+
+import std.math;
+import std.stdlib;
+
+// ============================================================================
+// Types — intmax_t / uintmax_t
+// ============================================================================
+
+pub type intmax_t  = i64;
+pub type uintmax_t = u64;
+
+// ============================================================================
+// imaxabs, imaxdiv
+// ============================================================================
+
+pub fn imaxabs(j: intmax_t) -> intmax_t {
+    if j < 0 { return -j; }
+    return j;
+}
+
+pub struct imaxdiv_t {
+    quot: intmax_t,
+    rem: intmax_t,
+}
+
+pub fn imaxdiv(numer: intmax_t, denom: intmax_t) -> imaxdiv_t {
+    return imaxdiv_t {
+        quot: numer / denom,
+        rem: numer % denom,
+    };
+}
+
+// ============================================================================
+// strtoimax, strtoumax
+// ============================================================================
+
+pub fn strtoimax(s: *u8, endptr: *mut *u8, base: i32) -> intmax_t {
+    return stdlib.strtol(s, endptr, base);
+}
+
+pub fn strtoumax(s: *u8, endptr: *mut *u8, base: i32) -> uintmax_t {
+    return stdlib.strtoul(s, endptr, base);
+}
+
+// ============================================================================
+// Width-specific format macros (as string constants for printf)
+// These would be used as: printf(PRId64, value)
+// In C these are macros; in tnC they're just string constants.
+// ============================================================================
+
+pub const PRId8: *u8   = "%d";
+pub const PRId16: *u8  = "%d";
+pub const PRId32: *u8  = "%d";
+pub const PRId64: *u8  = "%ld";
+pub const PRIi8: *u8   = "%d";
+pub const PRIi16: *u8  = "%d";
+pub const PRIi32: *u8  = "%d";
+pub const PRIi64: *u8  = "%ld";
+pub const PRIu8: *u8   = "%u";
+pub const PRIu16: *u8  = "%u";
+pub const PRIu32: *u8  = "%u";
+pub const PRIu64: *u8  = "%lu";
+pub const PRIo8: *u8   = "%o";
+pub const PRIo16: *u8  = "%o";
+pub const PRIo32: *u8  = "%o";
+pub const PRIo64: *u8  = "%lo";
+pub const PRIx8: *u8   = "%x";
+pub const PRIx16: *u8  = "%x";
+pub const PRIx32: *u8  = "%x";
+pub const PRIx64: *u8  = "%lx";
+pub const PRIX8: *u8   = "%X";
+pub const PRIX16: *u8  = "%X";
+pub const PRIX32: *u8  = "%X";
+pub const PRIX64: *u8  = "%lX";
+pub const PRIdMAX: *u8 = "%ld";
+pub const PRIuMAX: *u8 = "%lu";
+pub const PRIdPTR: *u8 = "%ld";
+pub const PRIuPTR: *u8 = "%lu";
+
+// SCN (scanf) format specifiers
+pub const SCNd8: *u8   = "%d";
+pub const SCNd16: *u8  = "%d";
+pub const SCNd32: *u8  = "%d";
+pub const SCNd64: *u8  = "%ld";
+pub const SCNu8: *u8   = "%u";
+pub const SCNu16: *u8  = "%u";
+pub const SCNu32: *u8  = "%u";
+pub const SCNu64: *u8  = "%lu";

@@ -1,0 +1,133 @@
+// ============================================================================
+// tnC Test Framework
+// ============================================================================
+// Minimal test runner. No libc.
+
+mod std.test;
+
+use std.os;
+use std.io;
+
+var total_tests: u32 = 0;
+var passed_tests: u32 = 0;
+var failed_tests: u32 = 0;
+var current_suite: []u8 = "";
+
+pub fn suite(name: []u8) {
+    current_suite = name;
+    var w = io.Writer.new(os.STDOUT);
+    w.write_str("\n--- ");
+    w.write_str(name);
+    w.write_str(" ---\n");
+    w.flush();
+}
+
+pub fn check(name: []u8, condition: bool) {
+    total_tests = total_tests + 1;
+    var w = io.Writer.new(os.STDOUT);
+    if condition {
+        passed_tests = passed_tests + 1;
+        w.write_str("  [PASS] ");
+    } else {
+        failed_tests = failed_tests + 1;
+        w.write_str("  [FAIL] ");
+    }
+    w.write_str(name);
+    w.write_byte('\n');
+    w.flush();
+}
+
+pub fn check_eq_i64(name: []u8, actual: i64, expected: i64) {
+    total_tests = total_tests + 1;
+    var w = io.Writer.new(os.STDOUT);
+    if actual == expected {
+        passed_tests = passed_tests + 1;
+        w.write_str("  [PASS] ");
+        w.write_str(name);
+    } else {
+        failed_tests = failed_tests + 1;
+        w.write_str("  [FAIL] ");
+        w.write_str(name);
+        w.write_str(" (expected ");
+        w.write_i64(expected);
+        w.write_str(", got ");
+        w.write_i64(actual);
+        w.write_byte(')');
+    }
+    w.write_byte('\n');
+    w.flush();
+}
+
+pub fn check_eq_u64(name: []u8, actual: u64, expected: u64) {
+    total_tests = total_tests + 1;
+    var w = io.Writer.new(os.STDOUT);
+    if actual == expected {
+        passed_tests = passed_tests + 1;
+        w.write_str("  [PASS] ");
+        w.write_str(name);
+    } else {
+        failed_tests = failed_tests + 1;
+        w.write_str("  [FAIL] ");
+        w.write_str(name);
+        w.write_str(" (expected ");
+        w.write_u64(expected);
+        w.write_str(", got ");
+        w.write_u64(actual);
+        w.write_byte(')');
+    }
+    w.write_byte('\n');
+    w.flush();
+}
+
+pub fn check_eq_bool(name: []u8, actual: bool, expected: bool) {
+    check(name, actual == expected);
+}
+
+pub fn check_eq_str(name: []u8, actual: []u8, expected: []u8) {
+    total_tests = total_tests + 1;
+    var w = io.Writer.new(os.STDOUT);
+    var equal = actual.len == expected.len;
+    if equal {
+        for var i: usize = 0; i < actual.len; i = i + 1 {
+            if actual[i] != expected[i] {
+                equal = false;
+                break;
+            }
+        }
+    }
+    if equal {
+        passed_tests = passed_tests + 1;
+        w.write_str("  [PASS] ");
+        w.write_str(name);
+    } else {
+        failed_tests = failed_tests + 1;
+        w.write_str("  [FAIL] ");
+        w.write_str(name);
+        w.write_str(" (expected \"");
+        w.write_str(expected);
+        w.write_str("\", got \"");
+        w.write_str(actual);
+        w.write_str("\")");
+    }
+    w.write_byte('\n');
+    w.flush();
+}
+
+pub fn summary() -> i32 {
+    var w = io.Writer.new(os.STDOUT);
+    w.write_str("\n========================================\n");
+    w.write_str("Test Results: ");
+    w.write_u64(@as(u64, passed_tests));
+    w.write_str(" passed, ");
+    w.write_u64(@as(u64, failed_tests));
+    w.write_str(" failed, ");
+    w.write_u64(@as(u64, total_tests));
+    w.write_str(" total\n");
+    w.write_str("========================================\n");
+    w.flush();
+
+    if failed_tests > 0 {
+        return 1;
+    }
+    return 0;
+}

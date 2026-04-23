@@ -1,0 +1,55 @@
+// ============================================================================
+// tnC Example — File Copy Utility
+// ============================================================================
+// Demonstrates file I/O, error handling with Result, and command-line args.
+
+use std.io;
+use std.os;
+use std.mem;
+
+@[export("main")]
+fn main(argc: i32, argv: **u8) -> i32 {
+    if argc != 3 {
+        io.eprintln("Usage: filecopy <source> <destination>");
+        return 1;
+    }
+
+    // Open source file
+    let src_fd = os.open(argv[1], os.O_RDONLY, 0);
+    if src_fd < 0 {
+        io.eprintln("Error: cannot open source file");
+        return 1;
+    }
+    defer os.close(src_fd);
+
+    // Create destination file
+    let dst_fd = os.open(argv[2], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644);
+    if dst_fd < 0 {
+        io.eprintln("Error: cannot create destination file");
+        return 1;
+    }
+    defer os.close(dst_fd);
+
+    // Copy loop
+    var buf: [4096]u8;
+    var total: u64 = 0;
+
+    loop {
+        let n = os.read(src_fd, &mut buf[0], 4096);
+        if n <= 0 { break; }
+        let written = os.write(dst_fd, &buf[0], @as(usize, n));
+        if written != n {
+            io.eprintln("Error: write failed");
+            return 1;
+        }
+        total = total + @as(u64, n);
+    }
+
+    var w = io.Writer.new(os.STDOUT);
+    w.write_str("Copied ");
+    w.write_u64(total);
+    w.write_str(" bytes\n");
+    w.flush();
+
+    return 0;
+}

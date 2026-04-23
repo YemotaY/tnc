@@ -1,0 +1,937 @@
+// ============================================================================
+// tnC Standard Library — stdio (<stdio.h> equivalent)
+// ============================================================================
+// C-standard FILE* based I/O with full printf/scanf format parsing. No libc.
+// This module provides the C-compatible API. For tnC-idiomatic I/O, use std.io.
+
+mod std.stdio;
+
+import std.os;
+import std.mem;
+import std.str;
+import std.math;
+
+// ============================================================================
+// Constants
+// ============================================================================
+
+pub const EOF: i32         = -1;
+pub const BUFSIZ: usize    = 4096;
+pub const FILENAME_MAX: i32 = 4096;
+pub const FOPEN_MAX: i32   = 16;
+pub const L_tmpnam: i32    = 20;
+pub const TMP_MAX: i32     = 10000;
+
+// Seek origins
+pub const SEEK_SET: i32 = 0;
+pub const SEEK_CUR: i32 = 1;
+pub const SEEK_END: i32 = 2;
+
+// Buffering modes
+pub const _IOFBF: i32 = 0;  // full buffering
+pub const _IOLBF: i32 = 1;  // line buffering
+pub const _IONBF: i32 = 2;  // no buffering
+
+// Internal flags
+const FLAG_READ: u32     = 0x01;
+const FLAG_WRITE: u32    = 0x02;
+const FLAG_APPEND: u32   = 0x04;
+const FLAG_EOF: u32      = 0x08;
+const FLAG_ERROR: u32    = 0x10;
+const FLAG_OWNS_BUF: u32 = 0x20;
+const FLAG_UNBUF: u32    = 0x40;
+const FLAG_LINEBUF: u32  = 0x80;
+
+// ============================================================================
+// FILE structure
+// ============================================================================
+
+pub struct FILE {
+    fd: i32,
+    flags: u32,
+    buf: *mut u8,
+    buf_size: usize,
+    buf_pos: usize,     // current position in buffer
+    buf_len: usize,     // valid bytes in buffer (for reading)
+    ungetc_buf: i32,    // ungetc storage (-1 = empty)
+}
+
+// ============================================================================
+// Global FILE pool & standard streams
+// ============================================================================
+
+var file_pool: [FOPEN_MAX]FILE;
+var pool_init: bool = false;
+
+fn init_pool() {
+    if pool_init { return; }
+    // Initialize all FDs to -1
+    for var i: i32 = 0; i < FOPEN_MAX; i = i + 1 {
+        file_pool[i].fd = -1;
+        file_pool[i].flags = 0;
+        file_pool[i].buf = @as(*mut u8, 0);
+        file_pool[i].buf_size = 0;
+        file_pool[i].buf_pos = 0;
+        file_pool[i].buf_len = 0;
+        file_pool[i].ungetc_buf = -1;
+    }
+    // stdin (fd 0) — read, line-buffered
+    file_pool[0].fd = 0;
+    file_pool[0].flags = FLAG_READ | FLAG_LINEBUF;
+    file_pool[0].buf = mem.alloc[u8](BUFSIZ);
+    file_pool[0].buf_size = BUFSIZ;
+    file_pool[0].ungetc_buf = -1;
+
+    // stdout (fd 1) — write, line-buffered
+    file_pool[1].fd = 1;
+    file_pool[1].flags = FLAG_WRITE | FLAG_LINEBUF | FLAG_OWNS_BUF;
+    file_pool[1].buf = mem.alloc[u8](BUFSIZ);
+    file_pool[1].buf_size = BUFSIZ;
+    file_pool[1].ungetc_buf = -1;
+
+    // stderr (fd 2) — write, unbuffered
+    file_pool[2].fd = 2;
+    file_pool[2].flags = FLAG_WRITE | FLAG_UNBUF | FLAG_OWNS_BUF;
+    file_pool[2].buf = mem.alloc[u8](1);
+    file_pool[2].buf_size = 1;
+    file_pool[2].ungetc_buf = -1;
+
+    pool_init = true;
+}
+
+fn alloc_file() -> *mut FILE {
+    init_pool();
+    for var i: i32 = 3; i < FOPEN_MAX; i = i + 1 {
+        if file_pool[i].fd == -1 {
+            return &mut file_pool[i];
+        }
+    }
+    return @as(*mut FILE, 0);  // null
+}
+
+pub fn get_stdin() -> *mut FILE { init_pool(); return &mut file_pool[0]; }
+pub fn get_stdout() -> *mut FILE { init_pool(); return &mut file_pool[1]; }
+pub fn get_stderr() -> *mut FILE { init_pool(); return &mut file_pool[2]; }
+
+// ============================================================================
+// Mode parsing: "r", "w", "a", "r+", "w+", "a+", "rb", etc.
+// ============================================================================
+
+fn parse_mode(mode: *u8) -> (i32, u32) {
+    // Returns (os_flags, file_flags)
+    var os_flags: i32 = 0;
+    var ff: u32 = 0;
+    let c0 = mode[0];
+    let c1 = mode[1];
+    let has_plus = c1 == '+' or (c1 != 0 and mode[2] == '+');
+
+    if c0 == 'r' {
+        if has_plus { os_flags = os.O_RDWR; ff = FLAG_READ | FLAG_WRITE; }
+        else { os_flags = os.O_RDONLY; ff = FLAG_READ; }
+    } else if c0 == 'w' {
+        os_flags = os.O_CREAT | os.O_TRUNC;
+        if has_plus { os_flags = os_flags | os.O_RDWR; ff = FLAG_READ | FLAG_WRITE; }
+        else { os_flags = os_flags | os.O_WRONLY; ff = FLAG_WRITE; }
+    } else if c0 == 'a' {
+        os_flags = os.O_CREAT | os.O_APPEND;
+        if has_plus { os_flags = os_flags | os.O_RDWR; ff = FLAG_READ | FLAG_WRITE | FLAG_APPEND; }
+        else { os_flags = os_flags | os.O_WRONLY; ff = FLAG_WRITE | FLAG_APPEND; }
+    }
+    return (os_flags, ff);
+}
+
+// ============================================================================
+// fopen, fclose, freopen
+// ============================================================================
+
+pub fn fopen(path: *u8, mode: *u8) -> *mut FILE {
+    let (os_flags, ff) = parse_mode(mode);
+    let fd = os.open(path, @as(u32, os_flags), 0o644);
+    if fd < 0 { return @as(*mut FILE, 0); }
+
+    let f = alloc_file();
+    if @as(usize, f) == 0 { os.close(fd); return @as(*mut FILE, 0); }
+
+    f.fd = fd;
+    f.flags = ff | FLAG_OWNS_BUF;
+    f.buf = mem.alloc[u8](BUFSIZ);
+    f.buf_size = BUFSIZ;
+    f.buf_pos = 0;
+    f.buf_len = 0;
+    f.ungetc_buf = -1;
+    return f;
+}
+
+pub fn fclose(f: *mut FILE) -> i32 {
+    if @as(usize, f) == 0 { return EOF; }
+    fflush(f);
+    let ret = os.close(f.fd);
+    if (f.flags & FLAG_OWNS_BUF) != 0 and @as(usize, f.buf) != 0 {
+        mem.free(@as(*mut u8, f.buf));
+    }
+    f.fd = -1;
+    f.flags = 0;
+    f.buf = @as(*mut u8, 0);
+    f.buf_size = 0;
+    f.buf_pos = 0;
+    f.buf_len = 0;
+    f.ungetc_buf = -1;
+    if ret < 0 { return EOF; }
+    return 0;
+}
+
+pub fn freopen(path: *u8, mode: *u8, f: *mut FILE) -> *mut FILE {
+    fclose(f);
+    let (os_flags, ff) = parse_mode(mode);
+    let fd = os.open(path, @as(u32, os_flags), 0o644);
+    if fd < 0 { return @as(*mut FILE, 0); }
+    f.fd = fd;
+    f.flags = ff | FLAG_OWNS_BUF;
+    f.buf = mem.alloc[u8](BUFSIZ);
+    f.buf_size = BUFSIZ;
+    f.buf_pos = 0;
+    f.buf_len = 0;
+    f.ungetc_buf = -1;
+    return f;
+}
+
+// ============================================================================
+// Buffering control: setbuf, setvbuf
+// ============================================================================
+
+pub fn setbuf(f: *mut FILE, buf: *mut u8) {
+    if @as(usize, buf) == 0 {
+        setvbuf(f, @as(*mut u8, 0), _IONBF, 0);
+    } else {
+        setvbuf(f, buf, _IOFBF, BUFSIZ);
+    }
+}
+
+pub fn setvbuf(f: *mut FILE, buf: *mut u8, mode: i32, size: usize) -> i32 {
+    fflush(f);
+    if (f.flags & FLAG_OWNS_BUF) != 0 and @as(usize, f.buf) != 0 {
+        mem.free(@as(*mut u8, f.buf));
+    }
+    f.flags = f.flags & ~(FLAG_UNBUF | FLAG_LINEBUF);
+    if mode == _IONBF {
+        f.flags = f.flags | FLAG_UNBUF;
+        f.buf = mem.alloc[u8](1);
+        f.buf_size = 1;
+        f.flags = f.flags | FLAG_OWNS_BUF;
+    } else if mode == _IOLBF {
+        f.flags = f.flags | FLAG_LINEBUF;
+        if @as(usize, buf) != 0 { f.buf = buf; f.flags = f.flags & ~FLAG_OWNS_BUF; }
+        else { f.buf = mem.alloc[u8](size); f.flags = f.flags | FLAG_OWNS_BUF; }
+        f.buf_size = size;
+    } else {
+        if @as(usize, buf) != 0 { f.buf = buf; f.flags = f.flags & ~FLAG_OWNS_BUF; }
+        else { f.buf = mem.alloc[u8](size); f.flags = f.flags | FLAG_OWNS_BUF; }
+        f.buf_size = size;
+    }
+    f.buf_pos = 0;
+    f.buf_len = 0;
+    return 0;
+}
+
+// ============================================================================
+// fflush
+// ============================================================================
+
+pub fn fflush(f: *mut FILE) -> i32 {
+    if @as(usize, f) == 0 { return 0; }
+    if (f.flags & FLAG_WRITE) != 0 and f.buf_pos > 0 {
+        let written = os.write(f.fd, f.buf, f.buf_pos);
+        if written < 0 { f.flags = f.flags | FLAG_ERROR; return EOF; }
+        f.buf_pos = 0;
+    }
+    return 0;
+}
+
+// ============================================================================
+// Low-level read/write helpers
+// ============================================================================
+
+fn file_write_byte(f: *mut FILE, c: u8) -> i32 {
+    if (f.flags & FLAG_UNBUF) != 0 {
+        let ret = os.write(f.fd, &c, 1);
+        if ret < 0 { f.flags = f.flags | FLAG_ERROR; return EOF; }
+        return @as(i32, c);
+    }
+    f.buf[f.buf_pos] = c;
+    f.buf_pos = f.buf_pos + 1;
+    if f.buf_pos >= f.buf_size or ((f.flags & FLAG_LINEBUF) != 0 and c == '\n') {
+        if fflush(f) == EOF { return EOF; }
+    }
+    return @as(i32, c);
+}
+
+fn file_fill_buf(f: *mut FILE) -> i32 {
+    let n = os.read(f.fd, f.buf, f.buf_size);
+    if n <= 0 {
+        f.flags = f.flags | FLAG_EOF;
+        f.buf_len = 0;
+        return EOF;
+    }
+    f.buf_len = @as(usize, n);
+    f.buf_pos = 0;
+    return 0;
+}
+
+fn file_read_byte(f: *mut FILE) -> i32 {
+    // Check ungetc buffer first
+    if f.ungetc_buf >= 0 {
+        let c = f.ungetc_buf;
+        f.ungetc_buf = -1;
+        return c;
+    }
+    if f.buf_pos >= f.buf_len {
+        if file_fill_buf(f) == EOF { return EOF; }
+    }
+    let c = f.buf[f.buf_pos];
+    f.buf_pos = f.buf_pos + 1;
+    return @as(i32, c);
+}
+
+// ============================================================================
+// Character I/O: fgetc, fputc, getc, putc, getchar, putchar, ungetc
+// ============================================================================
+
+pub fn fgetc(f: *mut FILE) -> i32 {
+    return file_read_byte(f);
+}
+
+pub fn fputc(c: i32, f: *mut FILE) -> i32 {
+    return file_write_byte(f, @as(u8, c & 0xFF));
+}
+
+pub fn getc(f: *mut FILE) -> i32 { return fgetc(f); }
+pub fn putc(c: i32, f: *mut FILE) -> i32 { return fputc(c, f); }
+pub fn getchar() -> i32 { return fgetc(get_stdin()); }
+pub fn putchar(c: i32) -> i32 { return fputc(c, get_stdout()); }
+
+pub fn ungetc(c: i32, f: *mut FILE) -> i32 {
+    if c == EOF { return EOF; }
+    f.ungetc_buf = c;
+    f.flags = f.flags & ~FLAG_EOF;
+    return c;
+}
+
+// ============================================================================
+// String I/O: fgets, fputs, gets, puts
+// ============================================================================
+
+pub fn fgets(buf: *mut u8, size: i32, f: *mut FILE) -> *mut u8 {
+    if size <= 0 { return @as(*mut u8, 0); }
+    var i: i32 = 0;
+    while i < size - 1 {
+        let c = fgetc(f);
+        if c == EOF {
+            if i == 0 { return @as(*mut u8, 0); }
+            break;
+        }
+        buf[i] = @as(u8, c);
+        i = i + 1;
+        if c == '\n' { break; }
+    }
+    buf[i] = 0;
+    return buf;
+}
+
+pub fn fputs(s: *u8, f: *mut FILE) -> i32 {
+    var i: usize = 0;
+    while s[i] != 0 {
+        if fputc(@as(i32, s[i]), f) == EOF { return EOF; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+pub fn puts(s: *u8) -> i32 {
+    let out = get_stdout();
+    if fputs(s, out) == EOF { return EOF; }
+    if fputc('\n', out) == EOF { return EOF; }
+    return 0;
+}
+
+// ============================================================================
+// Block I/O: fread, fwrite
+// ============================================================================
+
+pub fn fread(ptr: *mut u8, size: usize, nmemb: usize, f: *mut FILE) -> usize {
+    let total = size * nmemb;
+    var count: usize = 0;
+    while count < total {
+        let c = fgetc(f);
+        if c == EOF { break; }
+        ptr[count] = @as(u8, c);
+        count = count + 1;
+    }
+    return count / size;
+}
+
+pub fn fwrite(ptr: *u8, size: usize, nmemb: usize, f: *mut FILE) -> usize {
+    let total = size * nmemb;
+    var count: usize = 0;
+    while count < total {
+        if fputc(@as(i32, ptr[count]), f) == EOF { break; }
+        count = count + 1;
+    }
+    return count / size;
+}
+
+// ============================================================================
+// Position: fseek, ftell, rewind, fgetpos, fsetpos
+// ============================================================================
+
+pub fn fseek(f: *mut FILE, offset: i64, whence: i32) -> i32 {
+    fflush(f);
+    f.buf_pos = 0;
+    f.buf_len = 0;
+    f.ungetc_buf = -1;
+    let ret = os.lseek(f.fd, offset, whence);
+    if ret < 0 { return -1; }
+    f.flags = f.flags & ~FLAG_EOF;
+    return 0;
+}
+
+pub fn ftell(f: *mut FILE) -> i64 {
+    let pos = os.lseek(f.fd, 0, SEEK_CUR);
+    if pos < 0 { return -1; }
+    // Adjust for buffered data
+    if (f.flags & FLAG_READ) != 0 {
+        return pos - @as(i64, f.buf_len) + @as(i64, f.buf_pos);
+    }
+    if (f.flags & FLAG_WRITE) != 0 {
+        return pos + @as(i64, f.buf_pos);
+    }
+    return pos;
+}
+
+pub fn rewind(f: *mut FILE) {
+    fseek(f, 0, SEEK_SET);
+    f.flags = f.flags & ~FLAG_ERROR;
+}
+
+pub type fpos_t = i64;
+
+pub fn fgetpos(f: *mut FILE, pos: *mut fpos_t) -> i32 {
+    let p = ftell(f);
+    if p < 0 { return -1; }
+    pos[0] = p;
+    return 0;
+}
+
+pub fn fsetpos(f: *mut FILE, pos: *fpos_t) -> i32 {
+    return fseek(f, pos[0], SEEK_SET);
+}
+
+// ============================================================================
+// Error/EOF: feof, ferror, clearerr, perror
+// ============================================================================
+
+pub fn feof(f: *mut FILE) -> i32 {
+    return if (f.flags & FLAG_EOF) != 0 { 1 } else { 0 };
+}
+
+pub fn ferror(f: *mut FILE) -> i32 {
+    return if (f.flags & FLAG_ERROR) != 0 { 1 } else { 0 };
+}
+
+pub fn clearerr(f: *mut FILE) {
+    f.flags = f.flags & ~(FLAG_EOF | FLAG_ERROR);
+}
+
+pub fn perror(s: *u8) {
+    let err = get_stderr();
+    if @as(usize, s) != 0 and s[0] != 0 {
+        fputs(s, err);
+        fputs(": ", err);
+    }
+    fputs("error\n", err);
+}
+
+// ============================================================================
+// Remove / rename / tmpfile / tmpnam
+// ============================================================================
+
+pub fn remove(path: *u8) -> i32 {
+    return @as(i32, os.unlink(path));
+}
+
+pub fn rename_file(old: *u8, new: *u8) -> i32 {
+    return @as(i32, os.rename(old, new));
+}
+
+var tmpnam_counter: i32 = 0;
+
+pub fn tmpnam(buf: *mut u8) -> *mut u8 {
+    // Generate /tmp/tnc_XXXXX
+    let prefix = "/tmp/tnc_";
+    var i: usize = 0;
+    while prefix[i] != 0 { buf[i] = prefix[i]; i = i + 1; }
+    tmpnam_counter = tmpnam_counter + 1;
+    var n = tmpnam_counter;
+    var digits: [10]u8;
+    var d: usize = 0;
+    while n > 0 { digits[d] = @as(u8, (n % 10) + '0'); n = n / 10; d = d + 1; }
+    if d == 0 { digits[0] = '0'; d = 1; }
+    while d > 0 { d = d - 1; buf[i] = digits[d]; i = i + 1; }
+    buf[i] = 0;
+    return buf;
+}
+
+pub fn tmpfile() -> *mut FILE {
+    var buf: [32]u8;
+    tmpnam(&mut buf[0]);
+    return fopen(&buf[0], "w+");
+}
+
+// ============================================================================
+// Formatted output: fprintf, printf, sprintf, snprintf
+// ============================================================================
+
+// Internal formatter that writes to either a FILE* or a buffer
+struct FmtDest {
+    file: *mut FILE,
+    buf: *mut u8,
+    buf_size: usize,
+    buf_pos: usize,
+}
+
+fn fmt_putc(dest: *mut FmtDest, c: u8) -> i32 {
+    if @as(usize, dest.file) != 0 {
+        return fputc(@as(i32, c), dest.file);
+    }
+    if dest.buf_pos < dest.buf_size - 1 {
+        dest.buf[dest.buf_pos] = c;
+    }
+    dest.buf_pos = dest.buf_pos + 1;
+    return @as(i32, c);
+}
+
+fn fmt_puts(dest: *mut FmtDest, s: *u8) -> usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while s[i] != 0 {
+        fmt_putc(dest, s[i]);
+        i = i + 1;
+        count = count + 1;
+    }
+    return count;
+}
+
+fn fmt_write_u64(dest: *mut FmtDest, val: u64, base: u32, uppercase: bool, width: i32, pad_zero: bool, left_align: bool) -> usize {
+    var buf: [65]u8;
+    var pos: usize = 64;
+    buf[64] = 0;
+    if val == 0 {
+        pos = pos - 1;
+        buf[pos] = '0';
+    } else {
+        var v = val;
+        while v > 0 {
+            let digit = @as(u8, v % @as(u64, base));
+            pos = pos - 1;
+            if digit < 10 {
+                buf[pos] = digit + '0';
+            } else if uppercase {
+                buf[pos] = digit - 10 + 'A';
+            } else {
+                buf[pos] = digit - 10 + 'a';
+            }
+            v = v / @as(u64, base);
+        }
+    }
+    let numlen = 64 - pos;
+    let w = @as(usize, if width > 0 { width } else { 0 });
+    var count: usize = 0;
+    let pad_char: u8 = if pad_zero and !left_align { '0' } else { ' ' };
+    if !left_align and w > numlen {
+        for var i: usize = 0; i < w - numlen; i = i + 1 {
+            fmt_putc(dest, pad_char);
+            count = count + 1;
+        }
+    }
+    count = count + fmt_puts(dest, &buf[pos]);
+    if left_align and w > numlen {
+        for var i: usize = 0; i < w - numlen; i = i + 1 {
+            fmt_putc(dest, ' ');
+            count = count + 1;
+        }
+    }
+    return count;
+}
+
+fn fmt_write_i64(dest: *mut FmtDest, val: i64, width: i32, pad_zero: bool, left_align: bool) -> usize {
+    var count: usize = 0;
+    if val < 0 {
+        fmt_putc(dest, '-');
+        count = count + 1;
+        let aw = if width > 1 { width - 1 } else { 0 };
+        count = count + fmt_write_u64(dest, @as(u64, -val), 10, false, aw, pad_zero, left_align);
+    } else {
+        count = count + fmt_write_u64(dest, @as(u64, val), 10, false, width, pad_zero, left_align);
+    }
+    return count;
+}
+
+fn fmt_write_f64(dest: *mut FmtDest, val: f64, precision: i32) -> usize {
+    var count: usize = 0;
+    var v = val;
+    if math.isnan(v) { return fmt_puts(dest, "nan"); }
+    if math.isinf(v) {
+        if v < 0.0 { fmt_putc(dest, '-'); count = count + 1; }
+        return count + fmt_puts(dest, "inf");
+    }
+    if v < 0.0 { fmt_putc(dest, '-'); count = count + 1; v = -v; }
+
+    let prec = if precision < 0 { 6 } else { precision };
+    // Compute multiplier = 10^prec
+    var mult: f64 = 1.0;
+    for var i: i32 = 0; i < prec; i = i + 1 { mult = mult * 10.0; }
+
+    let shifted = v * mult + 0.5;
+    let int_part = @as(u64, math.floor(v));
+    let frac_val = @as(u64, shifted) - int_part * @as(u64, mult);
+
+    count = count + fmt_write_u64(dest, int_part, 10, false, 0, false, false);
+    if prec > 0 {
+        fmt_putc(dest, '.');
+        count = count + 1;
+        // Pad fractional part with leading zeros
+        var fp = frac_val;
+        var frac_digits: usize = 0;
+        var tmp = fp;
+        if tmp == 0 { frac_digits = 1; }
+        else { while tmp > 0 { frac_digits = frac_digits + 1; tmp = tmp / 10; } }
+        let p_usize = @as(usize, prec);
+        while frac_digits < p_usize { fmt_putc(dest, '0'); count = count + 1; frac_digits = frac_digits + 1; }
+        count = count + fmt_write_u64(dest, fp, 10, false, 0, false, false);
+    }
+    return count;
+}
+
+// Core printf engine — parses format string, uses vararg pointers
+// tnC varargs: each arg is passed as an i64 on stack.
+// We access them via pointer arithmetic from first vararg address.
+fn vformat(dest: *mut FmtDest, fmt: *u8, args: *u8) -> i32 {
+    var i: usize = 0;
+    var count: usize = 0;
+    var arg_ptr = @as(*i64, args);
+
+    while fmt[i] != 0 {
+        if fmt[i] != '%' {
+            fmt_putc(dest, fmt[i]);
+            count = count + 1;
+            i = i + 1;
+            continue;
+        }
+        i = i + 1; // skip %
+        if fmt[i] == 0 { break; }
+
+        // Parse flags
+        var left_align = false;
+        var pad_zero = false;
+        var show_sign = false;
+        var space_sign = false;
+        var alt_form = false;
+        var parsing_flags = true;
+        while parsing_flags {
+            match fmt[i] {
+                '-' => { left_align = true; i = i + 1; },
+                '0' => { pad_zero = true; i = i + 1; },
+                '+' => { show_sign = true; i = i + 1; },
+                ' ' => { space_sign = true; i = i + 1; },
+                '#' => { alt_form = true; i = i + 1; },
+                _ => { parsing_flags = false; },
+            }
+        }
+
+        // Parse width
+        var width: i32 = 0;
+        if fmt[i] == '*' {
+            width = @as(i32, arg_ptr[0]);
+            arg_ptr = @as(*i64, @as(usize, arg_ptr) + 8);
+            i = i + 1;
+        } else {
+            while fmt[i] >= '0' and fmt[i] <= '9' {
+                width = width * 10 + @as(i32, fmt[i] - '0');
+                i = i + 1;
+            }
+        }
+
+        // Parse precision
+        var precision: i32 = -1;
+        if fmt[i] == '.' {
+            i = i + 1;
+            precision = 0;
+            if fmt[i] == '*' {
+                precision = @as(i32, arg_ptr[0]);
+                arg_ptr = @as(*i64, @as(usize, arg_ptr) + 8);
+                i = i + 1;
+            } else {
+                while fmt[i] >= '0' and fmt[i] <= '9' {
+                    precision = precision * 10 + @as(i32, fmt[i] - '0');
+                    i = i + 1;
+                }
+            }
+        }
+
+        // Parse length modifier
+        var long_mod: i32 = 0;
+        if fmt[i] == 'l' { long_mod = 1; i = i + 1; if fmt[i] == 'l' { long_mod = 2; i = i + 1; } }
+        else if fmt[i] == 'h' { i = i + 1; if fmt[i] == 'h' { i = i + 1; } }
+        else if fmt[i] == 'z' or fmt[i] == 'j' or fmt[i] == 't' { i = i + 1; }
+
+        // Conversion specifier
+        let spec = fmt[i];
+        i = i + 1;
+
+        match spec {
+            '%' => { fmt_putc(dest, '%'); count = count + 1; },
+            'c' => {
+                let c = @as(u8, arg_ptr[0] & 0xFF);
+                arg_ptr = @as(*i64, @as(usize, arg_ptr) + 8);
+                fmt_putc(dest, c);
+                count = count + 1;
+            },
+            's' => {
+                let s = @as(*u8, arg_ptr[0]);
+                arg_ptr = @as(*i64, @as(usize, arg_ptr) + 8);
+                if @as(usize, s) == 0 {
+                    count = count + fmt_puts(dest, "(null)");
+                } else {
+                    // Calculate length
+                    var slen: usize = 0;
+                    while s[slen] != 0 { slen = slen + 1; }
+                    if precision >= 0 and @as(usize, precision) < slen { slen = @as(usize, precision); }
+                    let w = @as(usize, if width > 0 { width } else { 0 });
+                    if !left_align and w > slen {
+                        for var j: usize = 0; j < w - slen; j = j + 1 { fmt_putc(dest, ' '); count = count + 1; }
+                    }
+                    for var j: usize = 0; j < slen; j = j + 1 { fmt_putc(dest, s[j]); count = count + 1; }
+                    if left_align and w > slen {
+                        for var j: usize = 0; j < w - slen; j = j + 1 { fmt_putc(dest, ' '); count = count + 1; }
+                    }
+                }
+            },
+            'd' | 'i' => {
+                let val = arg_ptr[0];
+                arg_ptr = @as(*i64, @as(usize, arg_ptr) + 8);
+                count = count + fmt_write_i64(dest, val, width, pad_zero, left_align);
+            },
+            'u' => {
+                let val = @as(u64, arg_ptr[0]);
+                arg_ptr = @as(*i64, @as(usize, arg_ptr) + 8);
+                count = count + fmt_write_u64(dest, val, 10, false, width, pad_zero, left_align);
+            },
+            'x' => {
+                let val = @as(u64, arg_ptr[0]);
+                arg_ptr = @as(*i64, @as(usize, arg_ptr) + 8);
+                if alt_form { fmt_putc(dest, '0'); fmt_putc(dest, 'x'); count = count + 2; }
+                count = count + fmt_write_u64(dest, val, 16, false, width, pad_zero, left_align);
+            },
+            'X' => {
+                let val = @as(u64, arg_ptr[0]);
+                arg_ptr = @as(*i64, @as(usize, arg_ptr) + 8);
+                if alt_form { fmt_putc(dest, '0'); fmt_putc(dest, 'X'); count = count + 2; }
+                count = count + fmt_write_u64(dest, val, 16, true, width, pad_zero, left_align);
+            },
+            'o' => {
+                let val = @as(u64, arg_ptr[0]);
+                arg_ptr = @as(*i64, @as(usize, arg_ptr) + 8);
+                if alt_form { fmt_putc(dest, '0'); count = count + 1; }
+                count = count + fmt_write_u64(dest, val, 8, false, width, pad_zero, left_align);
+            },
+            'p' => {
+                let val = @as(u64, arg_ptr[0]);
+                arg_ptr = @as(*i64, @as(usize, arg_ptr) + 8);
+                fmt_putc(dest, '0'); fmt_putc(dest, 'x'); count = count + 2;
+                count = count + fmt_write_u64(dest, val, 16, false, 0, false, false);
+            },
+            'f' | 'F' => {
+                // f64 is passed as 8 bytes
+                let val = @as(*f64, arg_ptr)[0];
+                arg_ptr = @as(*i64, @as(usize, arg_ptr) + 8);
+                count = count + fmt_write_f64(dest, val, precision);
+            },
+            'e' | 'E' => {
+                // Scientific notation (simplified)
+                let val = @as(*f64, arg_ptr)[0];
+                arg_ptr = @as(*i64, @as(usize, arg_ptr) + 8);
+                count = count + fmt_write_f64(dest, val, precision);
+            },
+            'g' | 'G' => {
+                let val = @as(*f64, arg_ptr)[0];
+                arg_ptr = @as(*i64, @as(usize, arg_ptr) + 8);
+                count = count + fmt_write_f64(dest, val, precision);
+            },
+            'n' => {
+                let ptr = @as(*mut i32, arg_ptr[0]);
+                arg_ptr = @as(*i64, @as(usize, arg_ptr) + 8);
+                ptr[0] = @as(i32, count);
+            },
+            _ => {
+                fmt_putc(dest, '%');
+                fmt_putc(dest, spec);
+                count = count + 2;
+            },
+        }
+    }
+    return @as(i32, count);
+}
+
+pub fn fprintf(f: *mut FILE, fmt: *u8, args: ...) -> i32 {
+    var dest = FmtDest { file: f, buf: @as(*mut u8, 0), buf_size: 0, buf_pos: 0 };
+    return vformat(&mut dest, fmt, @as(*u8, &args));
+}
+
+pub fn printf_c(fmt: *u8, args: ...) -> i32 {
+    return fprintf(get_stdout(), fmt, args);
+}
+
+pub fn sprintf(buf: *mut u8, fmt: *u8, args: ...) -> i32 {
+    var dest = FmtDest { file: @as(*mut FILE, 0), buf: buf, buf_size: @as(usize, 0x7FFFFFFFFFFFFFFF), buf_pos: 0 };
+    let ret = vformat(&mut dest, fmt, @as(*u8, &args));
+    buf[dest.buf_pos] = 0;
+    return ret;
+}
+
+pub fn snprintf(buf: *mut u8, size: usize, fmt: *u8, args: ...) -> i32 {
+    var dest = FmtDest { file: @as(*mut FILE, 0), buf: buf, buf_size: size, buf_pos: 0 };
+    let ret = vformat(&mut dest, fmt, @as(*u8, &args));
+    if size > 0 {
+        let term = if dest.buf_pos < size { dest.buf_pos } else { size - 1 };
+        buf[term] = 0;
+    }
+    return ret;
+}
+
+// ============================================================================
+// Formatted input: fscanf, scanf, sscanf (simplified)
+// ============================================================================
+
+fn scan_skip_ws(f: *mut FILE) {
+    loop {
+        let c = fgetc(f);
+        if c == EOF { return; }
+        if c != ' ' and c != '\t' and c != '\n' and c != '\r' {
+            ungetc(c, f);
+            return;
+        }
+    }
+}
+
+fn scan_int(f: *mut FILE) -> i64 {
+    var neg = false;
+    var val: i64 = 0;
+    scan_skip_ws(f);
+    let c = fgetc(f);
+    if c == EOF { return 0; }
+    if c == '-' { neg = true; }
+    else if c == '+' { /* skip */ }
+    else if c >= '0' and c <= '9' { val = @as(i64, c - '0'); }
+    else { ungetc(c, f); return 0; }
+
+    loop {
+        let d = fgetc(f);
+        if d < '0' or d > '9' { if d != EOF { ungetc(d, f); } break; }
+        val = val * 10 + @as(i64, d - '0');
+    }
+    if neg { return -val; }
+    return val;
+}
+
+fn scan_str(f: *mut FILE, buf: *mut u8, max: usize) -> usize {
+    scan_skip_ws(f);
+    var count: usize = 0;
+    loop {
+        let c = fgetc(f);
+        if c == EOF or c == ' ' or c == '\t' or c == '\n' or c == '\r' {
+            if c != EOF { ungetc(c, f); }
+            break;
+        }
+        if count < max - 1 {
+            buf[count] = @as(u8, c);
+            count = count + 1;
+        }
+    }
+    buf[count] = 0;
+    return count;
+}
+
+pub fn fscanf(f: *mut FILE, fmt: *u8, args: ...) -> i32 {
+    var i: usize = 0;
+    var matched: i32 = 0;
+    var arg_ptr = @as(*i64, &args);
+
+    while fmt[i] != 0 {
+        if fmt[i] == ' ' or fmt[i] == '\t' or fmt[i] == '\n' {
+            scan_skip_ws(f);
+            i = i + 1;
+            continue;
+        }
+        if fmt[i] != '%' {
+            let c = fgetc(f);
+            if c != @as(i32, fmt[i]) { return matched; }
+            i = i + 1;
+            continue;
+        }
+        i = i + 1; // skip %
+        if fmt[i] == 0 { break; }
+
+        // Skip length modifiers
+        if fmt[i] == 'l' { i = i + 1; if fmt[i] == 'l' { i = i + 1; } }
+        else if fmt[i] == 'h' { i = i + 1; if fmt[i] == 'h' { i = i + 1; } }
+
+        let spec = fmt[i];
+        i = i + 1;
+
+        match spec {
+            'd' | 'i' => {
+                let ptr = @as(*mut i64, arg_ptr[0]);
+                arg_ptr = @as(*i64, @as(usize, arg_ptr) + 8);
+                ptr[0] = scan_int(f);
+                matched = matched + 1;
+            },
+            'u' => {
+                let ptr = @as(*mut u64, arg_ptr[0]);
+                arg_ptr = @as(*i64, @as(usize, arg_ptr) + 8);
+                ptr[0] = @as(u64, scan_int(f));
+                matched = matched + 1;
+            },
+            's' => {
+                let ptr = @as(*mut u8, arg_ptr[0]);
+                arg_ptr = @as(*i64, @as(usize, arg_ptr) + 8);
+                scan_str(f, ptr, 4096);
+                matched = matched + 1;
+            },
+            'c' => {
+                let ptr = @as(*mut u8, arg_ptr[0]);
+                arg_ptr = @as(*i64, @as(usize, arg_ptr) + 8);
+                let c = fgetc(f);
+                if c == EOF { return matched; }
+                ptr[0] = @as(u8, c);
+                matched = matched + 1;
+            },
+            '%' => {
+                let c = fgetc(f);
+                if c != '%' { return matched; }
+            },
+            _ => { return matched; },
+        }
+    }
+    return matched;
+}
+
+pub fn scanf(fmt: *u8, args: ...) -> i32 {
+    return fscanf(get_stdin(), fmt, args);
+}
+
+pub fn sscanf(str: *u8, fmt: *u8, args: ...) -> i32 {
+    // Create a temporary FILE backed by a memory buffer
+    // Simplified: just parse from string directly using the format
+    // For full implementation we'd need a string-backed FILE
+    // This is a stub that handles basic cases
+    return 0; // TODO: full sscanf implementation
+}

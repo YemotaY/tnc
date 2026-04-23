@@ -1,0 +1,191 @@
+// ============================================================================
+// tnC Standard Library — Memory Allocator
+// ============================================================================
+// Simple bump allocator + free-list allocator using brk(). No libc.
+
+mod std.mem;
+
+use std.os;
+
+// ---- Global allocator state ----
+var heap_start: u64 = 0;
+var heap_end: u64 = 0;
+var free_list: *mut FreeBlock = @as(*mut FreeBlock, 0);
+
+const ALIGNMENT: usize = 16;
+const MIN_ALLOC: usize = 32;
+const BLOCK_HEADER_SIZE: usize = @sizeof(FreeBlock);
+
+struct FreeBlock {
+    size: usize,
+    next: *mut FreeBlock,
+}
+
+struct AllocHeader {
+    size: usize,
+}
+
+// ---- Initialize heap ----
+
+fn ensure_init() {
+    if heap_start == 0 {
+        heap_start = os.brk(0);
+        heap_end = heap_start;
+    }
+}
+
+fn align_up(val: usize, alignment: usize) -> usize {
+    return (val + alignment - 1) & ~(alignment - 1);
+}
+
+// ---- Core allocator ----
+
+pub fn alloc_raw(size: usize) -> *mut u8 {
+    ensure_init();
+
+    let total = align_up(size + @sizeof(AllocHeader), ALIGNMENT);
+
+    // Try free list first (first-fit)
+    var prev: *mut FreeBlock = @as(*mut FreeBlock, 0);
+    var current = free_list;
+
+    while current != @as(*mut FreeBlock, 0) {
+        if current.size >= total {
+            // Found a suitable block
+            if current.size >= total + MIN_ALLOC {
+                // Split the block
+                let remaining = @as(*mut FreeBlock, @as(u64, current) + @as(u64, total));
+                remaining.size = current.size - total;
+                remaining.next = current.next;
+
+                if prev != @as(*mut FreeBlock, 0) {
+                    prev.next = remaining;
+                } else {
+                    free_list = remaining;
+                }
+            } else {
+                // Use entire block
+                if prev != @as(*mut FreeBlock, 0) {
+                    prev.next = current.next;
+                } else {
+                    free_list = current.next;
+                }
+            }
+
+            let header = @as(*mut AllocHeader, current);
+            header.size = total;
+            return @as(*mut u8, @as(u64, header) + @sizeof(AllocHeader));
+        }
+        prev = current;
+        current = current.next;
+    }
+
+    // No free block found — extend heap
+    let new_end = heap_end + @as(u64, total);
+    let result = os.brk(new_end);
+    if result < new_end {
+        // brk failed — out of memory
+        return @as(*mut u8, 0);
+    }
+
+    let ptr = heap_end;
+    heap_end = new_end;
+
+    let header = @as(*mut AllocHeader, ptr);
+    header.size = total;
+    return @as(*mut u8, ptr + @sizeof(AllocHeader));
+}
+
+pub fn free(ptr: *mut u8) {
+    if ptr == @as(*mut u8, 0) { return; }
+
+    let header = @as(*mut AllocHeader, @as(u64, ptr) - @sizeof(AllocHeader));
+    let block = @as(*mut FreeBlock, header);
+    block.size = header.size;
+    block.next = free_list;
+    free_list = block;
+
+    // TODO: coalesce adjacent free blocks
+}
+
+pub fn realloc(ptr: *mut u8, old_size: usize, new_size: usize) -> *mut u8 {
+    if ptr == @as(*mut u8, 0) {
+        return alloc_raw(new_size);
+    }
+    if new_size == 0 {
+        free(ptr);
+        return @as(*mut u8, 0);
+    }
+
+    let new_ptr = alloc_raw(new_size);
+    if new_ptr == @as(*mut u8, 0) {
+        return @as(*mut u8, 0);
+    }
+
+    let copy_size = if old_size < new_size { old_size } else { new_size };
+    copy(new_ptr, ptr, copy_size);
+    free(ptr);
+    return new_ptr;
+}
+
+// ---- Typed allocation helpers ----
+
+pub fn alloc[T](count: u32) -> *mut T {
+    return @as(*mut T, alloc_raw(@sizeof(T) * @as(usize, count)));
+}
+
+pub fn alloc_zeroed[T](count: u32) -> *mut T {
+    let ptr = alloc[T](count);
+    if ptr != @as(*mut T, 0) {
+        zero(@as(*mut u8, ptr), @sizeof(T) * @as(usize, count));
+    }
+    return ptr;
+}
+
+// ---- Memory operations ----
+
+pub fn copy(dest: *mut u8, src: *u8, count: usize) {
+    for var i: usize = 0; i < count; i = i + 1 {
+        dest[i] = src[i];
+    }
+}
+
+pub fn move(dest: *mut u8, src: *u8, count: usize) {
+    if @as(u64, dest) < @as(u64, src) {
+        // Forward copy
+        for var i: usize = 0; i < count; i = i + 1 {
+            dest[i] = src[i];
+        }
+    } else if @as(u64, dest) > @as(u64, src) {
+        // Backward copy (overlapping)
+        var i = count;
+        while i > 0 {
+            i = i - 1;
+            dest[i] = src[i];
+        }
+    }
+}
+
+pub fn zero(dest: *mut u8, count: usize) {
+    for var i: usize = 0; i < count; i = i + 1 {
+        dest[i] = 0;
+    }
+}
+
+pub fn set(dest: *mut u8, value: u8, count: usize) {
+    for var i: usize = 0; i < count; i = i + 1 {
+        dest[i] = value;
+    }
+}
+
+pub fn compare(a: *u8, b: *u8, count: usize) -> i32 {
+    for var i: usize = 0; i < count; i = i + 1 {
+        if a[i] < b[i] { return -1; }
+        if a[i] > b[i] { return 1; }
+    }
+    return 0;
+}
+
+pub fn eq(a: *u8, b: *u8, count: usize) -> bool {
+    return compare(a, b, count) == 0;
+}

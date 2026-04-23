@@ -1,0 +1,13 @@
+// ============================================================================
+// tnC Example — Hello, World!
+// ============================================================================
+// The simplest tnC program. Demonstrates direct syscall I/O.
+
+use std.os;
+
+@[export("main")]
+fn main() -> i32 {
+    let msg = "Hello, World!\n";
+    os.write(os.STDOUT, msg.ptr, msg.len);
+    return 0;
+}

@@ -1,0 +1,280 @@
+// ============================================================================
+// tnC Compiler — ELF Linker / Binary Output
+// ============================================================================
+// Produces x86-64 ELF executables from compiled machine code.
+
+mod compiler.linker;
+
+use std.mem;
+use std.str;
+use compiler.codegen.MachineCode;
+
+// ELF constants
+const ELF_MAGIC: u32           = 0x464C457F;    // 0x7f 'E' 'L' 'F'
+const ELFCLASS64: u8           = 2;
+const ELFDATA2LSB: u8          = 1;
+const EV_CURRENT: u8           = 1;
+const ELFOSABI_NONE: u8        = 0;
+const ET_EXEC: u16             = 2;             // Executable
+const EM_X86_64: u16           = 62;
+const PT_LOAD: u32             = 1;
+const PF_X: u32                = 0x1;
+const PF_W: u32                = 0x2;
+const PF_R: u32                = 0x4;
+const SHT_NULL: u32            = 0;
+const SHT_PROGBITS: u32        = 1;
+const SHT_STRTAB: u32          = 3;
+const SHF_ALLOC: u64           = 0x2;
+const SHF_EXECINSTR: u64       = 0x4;
+const SHF_WRITE: u64           = 0x1;
+
+const BASE_ADDR: u64           = 0x400000;
+const TEXT_ADDR: u64           = 0x401000;
+const DATA_ADDR: u64           = 0x402000;
+
+const ELF_HEADER_SIZE: u32     = 64;
+const PHDR_SIZE: u32           = 56;
+const SHDR_SIZE: u32           = 64;
+
+pub struct ElfLinker {
+    output: *mut u8,
+    out_pos: u32,
+    out_capacity: u32,
+}
+
+impl ElfLinker {
+    pub fn new() -> ElfLinker {
+        return ElfLinker {
+            output: mem.alloc[u8](1048576),  // 1MB buffer
+            out_pos: 0,
+            out_capacity: 1048576,
+        };
+    }
+
+    pub fn link(mut self, code: MachineCode) -> []u8 {
+        // Layout:
+        // 0x0000: ELF header (64 bytes)
+        // 0x0040: Program header table (2 entries × 56 bytes = 112 bytes)
+        // 0x00B0: Section header table (5 entries × 64 bytes = 320 bytes)
+        // 0x01F0: Section name string table (.shstrtab)
+        // 0x1000: .text section (code)
+        // 0x2000: .data section (data)
+
+        let text_offset: u32 = 0x1000;
+        let data_offset: u32 = 0x2000;
+        let text_size = code.text.len;
+        let data_size = code.data.len;
+
+        let shstrtab_offset: u32 = ELF_HEADER_SIZE + (2 * PHDR_SIZE) + (5 * SHDR_SIZE);
+        let shstrtab = "\0.text\0.data\0.shstrtab\0";
+        let shstrtab_size: u32 = 24;
+
+        // Compute entry point (absolute virtual address)
+        let entry = TEXT_ADDR + @as(u64, code.entry_point);
+
+        // ---- ELF Header ----
+        self.write_elf_header(entry, ELF_HEADER_SIZE, ELF_HEADER_SIZE + (2 * PHDR_SIZE));
+
+        // ---- Program Headers (2: text + data) ----
+        // PT_LOAD for .text: RX
+        self.write_phdr(
+            PT_LOAD,
+            PF_R | PF_X,
+            @as(u64, text_offset),            // offset in file
+            TEXT_ADDR,                         // vaddr
+            TEXT_ADDR,                         // paddr
+            @as(u64, text_size),              // file size
+            @as(u64, text_size),              // mem size
+            0x1000,                            // alignment
+        );
+        // PT_LOAD for .data: RW
+        self.write_phdr(
+            PT_LOAD,
+            PF_R | PF_W,
+            @as(u64, data_offset),
+            DATA_ADDR,
+            DATA_ADDR,
+            @as(u64, data_size),
+            @as(u64, data_size),
+            0x1000,
+        );
+
+        // ---- Section Headers (5: null, .text, .data, .shstrtab, end) ----
+        // SH[0]: null
+        self.write_shdr(0, SHT_NULL, 0, 0, 0, 0, 0, 0, 0, 0);
+
+        // SH[1]: .text   (name offset: 1 in shstrtab → ".text")
+        self.write_shdr(
+            1,                                 // name offset in shstrtab
+            SHT_PROGBITS,
+            SHF_ALLOC | SHF_EXECINSTR,
+            TEXT_ADDR,
+            @as(u64, text_offset),
+            @as(u64, text_size),
+            0, 0, 16, 0,
+        );
+
+        // SH[2]: .data   (name offset: 7 → ".data")
+        self.write_shdr(
+            7,
+            SHT_PROGBITS,
+            SHF_ALLOC | SHF_WRITE,
+            DATA_ADDR,
+            @as(u64, data_offset),
+            @as(u64, data_size),
+            0, 0, 8, 0,
+        );
+
+        // SH[3]: .shstrtab  (name offset: 13 → ".shstrtab")
+        self.write_shdr(
+            13,
+            SHT_STRTAB,
+            0,
+            0,
+            @as(u64, shstrtab_offset),
+            @as(u64, shstrtab_size),
+            0, 0, 1, 0,
+        );
+
+        // SH[4]: unused, marks end
+        self.write_shdr(0, SHT_NULL, 0, 0, 0, 0, 0, 0, 0, 0);
+
+        // ---- .shstrtab content ----
+        self.write_bytes(shstrtab, shstrtab_size);
+
+        // ---- Pad to .text offset ----
+        while self.out_pos < text_offset {
+            self.write_byte(0x00);
+        }
+
+        // ---- .text section ----
+        for var i: u32 = 0; i < text_size; i = i + 1 {
+            self.write_byte(code.text[i]);
+        }
+
+        // ---- Pad to .data offset ----
+        while self.out_pos < data_offset {
+            self.write_byte(0x00);
+        }
+
+        // ---- .data section ----
+        for var i: u32 = 0; i < data_size; i = i + 1 {
+            self.write_byte(code.data[i]);
+        }
+
+        return self.output[0..self.out_pos];
+    }
+
+    fn write_elf_header(mut self, entry: u64, phoff: u32, shoff: u32) {
+        // e_ident[16]
+        self.write_byte(0x7F);                 // magic
+        self.write_byte(0x45);                 // 'E'
+        self.write_byte(0x4C);                 // 'L'
+        self.write_byte(0x46);                 // 'F'
+        self.write_byte(ELFCLASS64);           // 64-bit
+        self.write_byte(ELFDATA2LSB);          // little-endian
+        self.write_byte(EV_CURRENT);           // version
+        self.write_byte(ELFOSABI_NONE);        // OS/ABI
+        // 8 bytes padding
+        for var i: u32 = 0; i < 8; i = i + 1 {
+            self.write_byte(0x00);
+        }
+        self.write_u16(ET_EXEC);               // e_type
+        self.write_u16(EM_X86_64);             // e_machine
+        self.write_u32(1);                     // e_version
+        self.write_u64(entry);                 // e_entry
+        self.write_u64(@as(u64, phoff));       // e_phoff
+        self.write_u64(@as(u64, shoff));       // e_shoff
+        self.write_u32(0);                     // e_flags
+        self.write_u16(@as(u16, ELF_HEADER_SIZE)); // e_ehsize
+        self.write_u16(@as(u16, PHDR_SIZE));   // e_phentsize
+        self.write_u16(2);                     // e_phnum
+        self.write_u16(@as(u16, SHDR_SIZE));   // e_shentsize
+        self.write_u16(5);                     // e_shnum
+        self.write_u16(3);                     // e_shstrndx (index of .shstrtab)
+    }
+
+    fn write_phdr(mut self, p_type: u32, p_flags: u32, p_offset: u64,
+                  p_vaddr: u64, p_paddr: u64, p_filesz: u64,
+                  p_memsz: u64, p_align: u64) {
+        self.write_u32(p_type);
+        self.write_u32(p_flags);
+        self.write_u64(p_offset);
+        self.write_u64(p_vaddr);
+        self.write_u64(p_paddr);
+        self.write_u64(p_filesz);
+        self.write_u64(p_memsz);
+        self.write_u64(p_align);
+    }
+
+    fn write_shdr(mut self, sh_name: u32, sh_type: u32, sh_flags: u64,
+                  sh_addr: u64, sh_offset: u64, sh_size: u64,
+                  sh_link: u32, sh_info: u32, sh_addralign: u64,
+                  sh_entsize: u64) {
+        self.write_u32(sh_name);
+        self.write_u32(sh_type);
+        self.write_u64(sh_flags);
+        self.write_u64(sh_addr);
+        self.write_u64(sh_offset);
+        self.write_u64(sh_size);
+        self.write_u32(sh_link);
+        self.write_u32(sh_info);
+        self.write_u64(sh_addralign);
+        self.write_u64(sh_entsize);
+    }
+
+    // ---- Write primitives (little-endian) ----
+
+    fn write_byte(mut self, b: u8) {
+        if self.out_pos >= self.out_capacity {
+            // Grow buffer
+            let new_cap = self.out_capacity * 2;
+            let new_buf = mem.alloc[u8](new_cap);
+            mem.copy(new_buf, self.output, self.out_pos);
+            mem.free(self.output);
+            self.output = new_buf;
+            self.out_capacity = new_cap;
+        }
+        self.output[self.out_pos] = b;
+        self.out_pos = self.out_pos + 1;
+    }
+
+    fn write_bytes(mut self, data: []u8, len: u32) {
+        for var i: u32 = 0; i < len; i = i + 1 {
+            self.write_byte(data[i]);
+        }
+    }
+
+    fn write_u16(mut self, val: u16) {
+        self.write_byte(@as(u8, val & 0xFF));
+        self.write_byte(@as(u8, (val >> 8) & 0xFF));
+    }
+
+    fn write_u32(mut self, val: u32) {
+        self.write_byte(@as(u8, val & 0xFF));
+        self.write_byte(@as(u8, (val >> 8) & 0xFF));
+        self.write_byte(@as(u8, (val >> 16) & 0xFF));
+        self.write_byte(@as(u8, (val >> 24) & 0xFF));
+    }
+
+    fn write_u64(mut self, val: u64) {
+        self.write_u32(@as(u32, val & 0xFFFFFFFF));
+        self.write_u32(@as(u32, (val >> 32) & 0xFFFFFFFF));
+    }
+}
+
+// ---- Public API for the compiler ----
+
+pub fn link_executable(code: MachineCode, output_path: []u8) -> bool {
+    let mut linker = ElfLinker.new();
+    let elf_data = linker.link(code);
+
+    // Write to file using syscall
+    let fd = @syscall(2, output_path.ptr, 0x241, 0o755);  // open(path, O_WRONLY|O_CREAT|O_TRUNC, 0755)
+    if fd < 0 {
+        return false;
+    }
+    let written = @syscall(1, fd, elf_data.ptr, elf_data.len);  // write
+    @syscall(3, fd, 0, 0);                                       // close
+    return written == @as(i64, elf_data.len);
+}

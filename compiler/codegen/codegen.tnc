@@ -1,0 +1,1370 @@
+// ============================================================================
+// tnC Compiler — x86-64 Code Generator
+// ============================================================================
+// Translates IR to x86-64 machine code.
+//
+// Calling convention: System V AMD64 ABI (see docs/spec/abi.md)
+//   Integer args (1-6): rdi, rsi, rdx, rcx, r8, r9
+//   Integer args (7+):  pushed onto stack right-to-left
+//   Return value:       rax (low 64), rdx (high 64 for 128-bit)
+//   Callee-saved:       rbx, rbp, rsp, r12, r13, r14, r15
+//   Caller-saved:       rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11
+//   Stack alignment:    16-byte aligned before `call`
+//   Red zone:           128 bytes below rsp (leaf functions only)
+//
+// Syscall convention (Linux x86-64):
+//   Syscall number: rax
+//   Args: rdi, rsi, rdx, r10, r8, r9  (note: r10, NOT rcx)
+//   Clobbered: rcx, r11
+//   Return: rax
+
+mod compiler.codegen;
+
+use std.mem;
+use std.str;
+use compiler.ir.{IRModule, IRFunction, IRBlock, IRInstr, IROpcode, IRValue};
+
+// x86-64 Register assignments
+// Calling convention (System V AMD64 ABI):
+//   Args: rdi, rsi, rdx, rcx, r8, r9
+//   Return: rax
+//   Callee-saved: rbx, rbp, r12-r15
+//   Caller-saved: rax, rcx, rdx, rsi, rdi, r8-r11
+
+pub enum Register {
+    RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI,
+    R8, R9, R10, R11, R12, R13, R14, R15,
+}
+
+pub struct MachineCode {
+    text: []u8,         // .text section bytes
+    data: []u8,         // .data section bytes
+    entry_point: u64,   // entry point offset in .text
+}
+
+// Argument passing registers, in order (System V AMD64 ABI)
+const ARG_REGS_COUNT: u32 = 6;
+// rdi=0x07, rsi=0x06, rdx=0x02, rcx=0x01, r8=0x00(REX.B), r9=0x01(REX.B)
+// We encode these as Register enum indices for emit helpers
+
+// Callee-saved register tracking
+struct CalleeSavedState {
+    uses_rbx: bool,
+    uses_r12: bool,
+    uses_r13: bool,
+    uses_r14: bool,
+    uses_r15: bool,
+    save_count: u32,    // how many callee-saved regs are pushed
+}
+
+pub struct CodeGenerator {
+    ir: IRModule,
+    text: *mut u8,
+    text_pos: u32,
+    text_capacity: u32,
+    data: *mut u8,
+    data_pos: u32,
+    data_capacity: u32,
+    label_offsets: *mut LabelOffset,
+    label_count: u32,
+    fixups: *mut CodeFixup,
+    fixup_count: u32,
+    stack_size: u32,
+    frame_locals: u32,      // size of local variable area
+    callee_saved: CalleeSavedState,
+    is_leaf: bool,          // true if function makes no calls
+    asm_text: *mut u8,
+    asm_pos: u32,
+}
+
+struct LabelOffset {
+    name: []u8,
+    offset: u32,
+}
+
+struct CodeFixup {
+    offset: u32,       // offset in .text where to patch
+    label: []u8,       // target label
+    kind: FixupKind,
+}
+
+enum FixupKind {
+    Rel32,             // 32-bit relative (for call/jmp)
+    Abs64,             // 64-bit absolute (for movabs)
+}
+
+impl CodeGenerator {
+    pub fn new(ir: IRModule) -> CodeGenerator {
+        return CodeGenerator {
+            ir: ir,
+            text: mem.alloc[u8](65536),
+            text_pos: 0,
+            text_capacity: 65536,
+            data: mem.alloc[u8](65536),
+            data_pos: 0,
+            data_capacity: 65536,
+            label_offsets: mem.alloc[LabelOffset](1024),
+            label_count: 0,
+            fixups: mem.alloc[CodeFixup](1024),
+            fixup_count: 0,
+            stack_size: 0,
+            frame_locals: 0,
+            callee_saved: CalleeSavedState {
+                uses_rbx: false,
+                uses_r12: false,
+                uses_r13: false,
+                uses_r14: false,
+                uses_r15: false,
+                save_count: 0,
+            },
+            is_leaf: true,
+            asm_text: mem.alloc[u8](65536),
+            asm_pos: 0,
+        };
+    }
+
+    pub fn generate(mut self) -> MachineCode {
+        // Generate _start wrapper that calls main
+        self.gen_start_stub();
+
+        // Generate each function
+        for var i: u32 = 0; i < self.ir.fn_count; i = i + 1 {
+            self.gen_function(&self.ir.functions[i]);
+        }
+
+        // Generate string constants in .data
+        for var i: u32 = 0; i < self.ir.string_count; i = i + 1 {
+            self.record_label(str.format(".str{}", i), self.data_pos);
+            let s = self.ir.strings[i];
+            for var j: u32 = 0; j < s.len; j = j + 1 {
+                self.emit_data_byte(s[j]);
+            }
+            self.emit_data_byte(0); // null terminator
+        }
+
+        // Apply fixups
+        self.apply_fixups();
+
+        return MachineCode {
+            text: self.text[0..self.text_pos],
+            data: self.data[0..self.data_pos],
+            entry_point: 0, // _start is at offset 0
+        };
+    }
+
+    fn gen_start_stub(mut self) {
+        // _start:
+        //   xor rbp, rbp          ; clear frame pointer (ABI: outermost frame)
+        //   mov rbx, rsp          ; save original stack pointer
+        //   pop rdi               ; argc
+        //   mov rsi, rsp          ; argv
+        //
+        //   ; Stack guard page: mmap PROT_NONE at bottom of stack
+        //   ; We compute a guard page address at (rsp - 2MB) aligned to page
+        //   ; This catches stack overflow before it silently corrupts memory.
+        //   mov rax, rsp          ; current stack top
+        //   sub rax, 0x200000     ; 2MB below current position (generous stack)
+        //   and rax, -4096        ; page-align down
+        //   ; Now map that page as PROT_NONE
+        //   push rdi              ; save argc
+        //   push rsi              ; save argv
+        //   mov r9, 0             ; offset = 0
+        //   mov r8, -1            ; fd = -1
+        //   mov r10, 0x32         ; flags = MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS
+        //   xor rdx, rdx          ; prot = PROT_NONE (0)
+        //   mov rsi, 4096         ; length = one page
+        //   mov rdi, rax          ; addr = computed guard address
+        //   mov rax, 9            ; SYS_mmap
+        //   syscall
+        //   ; (ignore result — if it fails, we proceed without guard page)
+        //   pop rsi               ; restore argv
+        //   pop rdi               ; restore argc
+        //
+        //   and rsp, -16          ; align stack to 16 bytes (AFTER saves)
+        //   call main
+        //   mov rdi, rax          ; exit code
+        //   mov rax, 60           ; SYS_exit
+        //   syscall
+
+        self.record_label("_start", self.text_pos);
+
+        // xor rbp, rbp                          ; 48 31 ED
+        self.emit3(0x48, 0x31, 0xED);
+        // pop rdi                               ; 5F
+        self.emit1(0x5F);
+        // mov rsi, rsp                          ; 48 89 E6
+        self.emit3(0x48, 0x89, 0xE6);
+
+        // --- Stack guard page via mmap at computed stack bottom ---
+        // mov rax, rsp                          ; 48 89 E0
+        self.emit3(0x48, 0x89, 0xE0);
+        // sub rax, 0x200000 (2MB)               ; 48 2D 00002000
+        self.emit2(0x48, 0x2D);
+        self.emit4(0x00, 0x00, 0x20, 0x00);
+        // and rax, -4096                        ; 48 25 00F0FFFF
+        self.emit2(0x48, 0x25);
+        self.emit4(0x00, 0xF0, 0xFF, 0xFF);
+
+        // Save argc/argv before syscall clobbers rdi/rsi
+        // push rdi                              ; 57
+        self.emit1(0x57);
+        // push rsi                              ; 56
+        self.emit1(0x56);
+
+        // Setup mmap syscall args (note: r10 for arg4, not rcx)
+        // xor r9d, r9d                          ; 45 31 C9
+        self.emit3(0x45, 0x31, 0xC9);
+        // mov r8, -1                            ; 49 C7 C0 FFFFFFFF
+        self.emit3(0x49, 0xC7, 0xC0);
+        self.emit4(0xFF, 0xFF, 0xFF, 0xFF);
+        // mov r10d, 0x32                        ; 41 BA 32000000
+        // MAP_FIXED(0x10) | MAP_PRIVATE(0x02) | MAP_ANONYMOUS(0x20) = 0x32
+        self.emit2(0x41, 0xBA);
+        self.emit4(0x32, 0x00, 0x00, 0x00);
+        // xor rdx, rdx                          ; 48 31 D2
+        self.emit3(0x48, 0x31, 0xD2);
+        // mov rsi, 4096                         ; 48 C7 C6 00100000
+        self.emit3(0x48, 0xC7, 0xC6);
+        self.emit4(0x00, 0x10, 0x00, 0x00);
+        // mov rdi, rax                          ; 48 89 C7
+        self.emit3(0x48, 0x89, 0xC7);
+        // mov rax, 9 (SYS_mmap)                 ; 48 C7 C0 09000000
+        self.emit3(0x48, 0xC7, 0xC0);
+        self.emit4(0x09, 0x00, 0x00, 0x00);
+        // syscall                               ; 0F 05
+        self.emit2(0x0F, 0x05);
+
+        // Restore argc/argv
+        // pop rsi                               ; 5E
+        self.emit1(0x5E);
+        // pop rdi                               ; 5F
+        self.emit1(0x5F);
+
+        // Align stack to 16 bytes AFTER all pushes/pops
+        // and rsp, -16                          ; 48 83 E4 F0
+        self.emit4(0x48, 0x83, 0xE4, 0xF0);
+
+        // call main                             ; E8 rel32
+        self.emit1(0xE8);
+        self.add_fixup("main", FixupKind.Rel32);
+        self.emit4(0x00, 0x00, 0x00, 0x00);
+
+        // mov rdi, rax                          ; 48 89 C7
+        self.emit3(0x48, 0x89, 0xC7);
+
+        // mov rax, 60 (SYS_exit)                ; 48 C7 C0 3C000000
+        self.emit3(0x48, 0xC7, 0xC0);
+        self.emit4(0x3C, 0x00, 0x00, 0x00);
+
+        // syscall                               ; 0F 05
+        self.emit2(0x0F, 0x05);
+    }
+
+    fn gen_function(mut self, func: *IRFunction) {
+        self.record_label(func.name, self.text_pos);
+
+        // Reset per-function state
+        self.frame_locals = func.local_size;
+        self.is_leaf = true;
+        self.callee_saved = CalleeSavedState {
+            uses_rbx: false,
+            uses_r12: false,
+            uses_r13: false,
+            uses_r14: false,
+            uses_r15: false,
+            save_count: 0,
+        };
+
+        // Pre-scan: check if function calls anything (determines leaf status)
+        // and which callee-saved registers are used
+        for var i: u32 = 0; i < func.block_count; i = i + 1 {
+            for var j: u32 = 0; j < func.blocks[i].instr_count; j = j + 1 {
+                if func.blocks[i].instrs[j].opcode == IROpcode.Call {
+                    self.is_leaf = false;
+                }
+            }
+        }
+
+        // For non-leaf functions we may use callee-saved regs as scratch.
+        // For now, conservatively save rbx for any non-trivial function.
+        if not self.is_leaf {
+            self.callee_saved.uses_rbx = true;
+            self.callee_saved.save_count = 1;
+        }
+
+        // ====================================================================
+        // Function Prologue (System V AMD64 ABI)
+        // ====================================================================
+        // push rbp                          ; save caller's frame pointer
+        // mov rbp, rsp                      ; establish our frame
+        // [push callee-saved registers]     ; rbx, r12, r13, r14, r15 (if used)
+        // sub rsp, frame_size               ; allocate locals (16-byte aligned)
+
+        // push rbp                              ; 55
+        self.emit1(0x55);
+        // mov rbp, rsp                          ; 48 89 E5
+        self.emit3(0x48, 0x89, 0xE5);
+
+        // Save callee-saved registers (in canonical order)
+        if self.callee_saved.uses_rbx {
+            self.emit1(0x53);                    // push rbx
+        }
+        if self.callee_saved.uses_r12 {
+            self.emit2(0x41, 0x54);              // push r12
+        }
+        if self.callee_saved.uses_r13 {
+            self.emit2(0x41, 0x55);              // push r13
+        }
+        if self.callee_saved.uses_r14 {
+            self.emit2(0x41, 0x56);              // push r14
+        }
+        if self.callee_saved.uses_r15 {
+            self.emit2(0x41, 0x57);              // push r15
+        }
+
+        // Calculate frame size:
+        //   After push rbp: rsp is at 16n (aligned, since call pushed 8 + push rbp = 16)
+        //   Each callee-saved push adds 8 bytes
+        //   We need locals + spill area, and final rsp must be 16-byte aligned
+        //   before any `call` instruction.
+        //
+        // total_pushed = 8 (push rbp) + 8 * save_count
+        // If (total_pushed % 16 == 0), locals must be 16-byte aligned
+        // If (total_pushed % 16 == 8), locals must be 16n+8 to restore alignment
+
+        let callee_push_bytes = self.callee_saved.save_count * 8;
+        // After push rbp + callee pushes:
+        //   rsp = entry_rsp - 8(retaddr) - 8(rbp) - callee_push_bytes
+        // We need (entry_rsp - 8) to be where rbp points (16-byte aligned after push rbp)
+        // The callee pushes may break alignment. We must compute:
+        let alignment_offset = callee_push_bytes % 16;
+        var local_space = self.frame_locals;
+        // Ensure local_space + alignment makes rsp 16-byte aligned
+        // On function entry: rsp = 16n + 8 (due to call pushing 8-byte retaddr)
+        // After push rbp: rsp = 16n (aligned)
+        // After callee pushes: rsp = 16n - callee_push_bytes
+        // If callee_push_bytes is odd*8 (8, 24, 40..): rsp = 16n+8, need odd sub
+        // If callee_push_bytes is even*8 (0, 16, 32..): rsp = 16n, need even sub
+        if alignment_offset == 8 {
+            // rsp is currently 16n+8, so sub must bring to 16n: need 16-aligned + 8
+            local_space = ((local_space + 15) & 0xFFFFFFF0) + 8;
+            if local_space < self.frame_locals + 8 {
+                local_space = local_space + 16;
+            }
+        } else {
+            // rsp is currently 16n, so sub must keep 16n
+            local_space = (local_space + 15) & 0xFFFFFFF0;
+        }
+
+        self.stack_size = local_space;
+
+        if self.stack_size > 0 {
+            if self.stack_size <= 127 {
+                // sub rsp, imm8                    ; 48 83 EC imm8
+                self.emit4(0x48, 0x83, 0xEC, @as(u8, self.stack_size));
+            } else {
+                // sub rsp, imm32                   ; 48 81 EC imm32
+                self.emit3(0x48, 0x81, 0xEC);
+                self.emit_dword(self.stack_size);
+            }
+        }
+
+        // Spill register arguments to stack slots
+        // ARG_REG[0]=rdi, ARG_REG[1]=rsi, ARG_REG[2]=rdx,
+        // ARG_REG[3]=rcx, ARG_REG[4]=r8, ARG_REG[5]=r9
+        //
+        // CRITICAL: Callee-saved registers are pushed between rbp and the
+        // local area. With save_count pushes, the layout is:
+        //   [rbp]          = saved rbp
+        //   [rbp - 8]      = saved rbx      (if uses_rbx)
+        //   [rbp - 16]     = saved r12      (if uses_r12)
+        //   ... etc ...
+        //   [rbp - 8*save_count]     = first callee-save slot
+        //   [rbp - 8*(save_count+1)] = param 1 spill slot
+        //   [rbp - 8*(save_count+2)] = param 2 spill slot
+        //   ... etc ...
+        //
+        // Parameters are stored at [rbp - 8*(save_count + i)] using sub rsp
+        // area. We use the frame_locals area which starts after callee-saved
+        // pushes. Since sub rsp allocated space below the callee-saved pushes,
+        // we address params relative to rbp with proper offset.
+        //
+        // Offset base = 8 * (save_count + 1) bytes below rbp
+        // (save_count callee-saved pushes each take 8 bytes)
+        let param_base = (self.callee_saved.save_count + 1) * 8;
+        let param_count = if func.params != null { func.params.len } else { 0 };
+
+        // Emit mov [rbp - offset], reg for each parameter
+        // We use the ModR/M + SIB + disp8/disp32 encoding with rbp base
+        // For small negative offsets (fits in i8): [rbp + disp8]
+        // For larger offsets: [rbp + disp32]
+        for var pi: u32 = 0; pi < param_count and pi < ARG_REGS_COUNT; pi = pi + 1 {
+            let offset = param_base + pi * 8;
+            let neg_offset = @as(i32, 0) - @as(i32, offset);
+
+            // Choose source register encoding based on parameter index
+            // arg1=rdi(0x07), arg2=rsi(0x06), arg3=rdx(0x02),
+            // arg4=rcx(0x01), arg5=r8, arg6=r9
+            if pi == 0 {
+                // mov [rbp - offset], rdi
+                // REX.W=48, opcode=89, ModRM: rdi→7, rbp-disp
+                if offset <= 128 {
+                    // [rbp + disp8]: ModRM = 0x7D, disp8 = -offset
+                    self.emit4(0x48, 0x89, 0x7D, @as(u8, neg_offset & 0xFF));
+                } else {
+                    self.emit3(0x48, 0x89, 0xBD);  // [rbp + disp32]
+                    self.emit_dword(@as(u32, neg_offset));
+                }
+            } else if pi == 1 {
+                // mov [rbp - offset], rsi
+                if offset <= 128 {
+                    self.emit4(0x48, 0x89, 0x75, @as(u8, neg_offset & 0xFF));
+                } else {
+                    self.emit3(0x48, 0x89, 0xB5);
+                    self.emit_dword(@as(u32, neg_offset));
+                }
+            } else if pi == 2 {
+                // mov [rbp - offset], rdx
+                if offset <= 128 {
+                    self.emit4(0x48, 0x89, 0x55, @as(u8, neg_offset & 0xFF));
+                } else {
+                    self.emit3(0x48, 0x89, 0x95);
+                    self.emit_dword(@as(u32, neg_offset));
+                }
+            } else if pi == 3 {
+                // mov [rbp - offset], rcx
+                if offset <= 128 {
+                    self.emit4(0x48, 0x89, 0x4D, @as(u8, neg_offset & 0xFF));
+                } else {
+                    self.emit3(0x48, 0x89, 0x8D);
+                    self.emit_dword(@as(u32, neg_offset));
+                }
+            } else if pi == 4 {
+                // mov [rbp - offset], r8 — REX.WR = 4C
+                if offset <= 128 {
+                    self.emit4(0x4C, 0x89, 0x45, @as(u8, neg_offset & 0xFF));
+                } else {
+                    self.emit3(0x4C, 0x89, 0x85);
+                    self.emit_dword(@as(u32, neg_offset));
+                }
+            } else if pi == 5 {
+                // mov [rbp - offset], r9 — REX.WR = 4C
+                if offset <= 128 {
+                    self.emit4(0x4C, 0x89, 0x4D, @as(u8, neg_offset & 0xFF));
+                } else {
+                    self.emit3(0x4C, 0x89, 0x8D);
+                    self.emit_dword(@as(u32, neg_offset));
+                }
+            }
+        }
+        // Args 7+ are already on the stack at [rbp+16], [rbp+24], etc.
+
+        // Generate blocks
+        for var i: u32 = 0; i < func.block_count; i = i + 1 {
+            self.gen_block(&func.blocks[i]);
+        }
+
+        // ====================================================================
+        // Function Epilogue (System V AMD64 ABI)
+        // ====================================================================
+        // Only emit fallthrough epilogue if the last instruction in the last
+        // block is NOT a Return or Jump (which already emit their own epilogue
+        // or transfer control elsewhere). This avoids unreachable dead code.
+        var needs_fallthrough_epilogue = true;
+        if func.block_count > 0 {
+            let last_block = &func.blocks[func.block_count - 1];
+            if last_block.instr_count > 0 {
+                let last_op = last_block.instrs[last_block.instr_count - 1].opcode;
+                if last_op == IROpcode.Return or last_op == IROpcode.Jump {
+                    needs_fallthrough_epilogue = false;
+                }
+            }
+        }
+        if needs_fallthrough_epilogue {
+            self.emit_epilogue();
+        }
+    }
+
+    fn emit_epilogue(mut self) {
+        // Deallocate locals
+        if self.stack_size > 0 {
+            if self.stack_size <= 127 {
+                // add rsp, imm8                    ; 48 83 C4 imm8
+                self.emit4(0x48, 0x83, 0xC4, @as(u8, self.stack_size));
+            } else {
+                // add rsp, imm32                   ; 48 81 C4 imm32
+                self.emit3(0x48, 0x81, 0xC4);
+                self.emit_dword(self.stack_size);
+            }
+        }
+
+        // Restore callee-saved registers (reverse order of saving)
+        if self.callee_saved.uses_r15 {
+            self.emit2(0x41, 0x5F);              // pop r15
+        }
+        if self.callee_saved.uses_r14 {
+            self.emit2(0x41, 0x5E);              // pop r14
+        }
+        if self.callee_saved.uses_r13 {
+            self.emit2(0x41, 0x5D);              // pop r13
+        }
+        if self.callee_saved.uses_r12 {
+            self.emit2(0x41, 0x5C);              // pop r12
+        }
+        if self.callee_saved.uses_rbx {
+            self.emit1(0x5B);                    // pop rbx
+        }
+
+        // pop rbp                               ; 5D
+        self.emit1(0x5D);
+        // ret                                   ; C3
+        self.emit1(0xC3);
+    }
+
+    fn gen_block(mut self, block: *IRBlock) {
+        self.record_label(block.label, self.text_pos);
+
+        for var i: u32 = 0; i < block.instr_count; i = i + 1 {
+            self.gen_instr(&block.instrs[i]);
+        }
+    }
+
+    fn gen_instr(mut self, instr: *IRInstr) {
+        match instr.opcode {
+            IROpcode.LoadImm => {
+                // mov rax, imm64
+                if instr.imm >= -2147483648 and instr.imm <= 2147483647 {
+                    // mov rax, imm32 (sign-extended)
+                    self.emit3(0x48, 0xC7, 0xC0);
+                    self.emit_dword(@as(u32, instr.imm));
+                } else {
+                    // movabs rax, imm64
+                    self.emit2(0x48, 0xB8);
+                    self.emit_qword(@as(u64, instr.imm));
+                }
+                // push rax (put on virtual stack)
+                self.emit1(0x50);
+            },
+
+            IROpcode.Add => {
+                // pop rcx; pop rax; add rax, rcx; push rax
+                self.emit1(0x59);                  // pop rcx
+                self.emit1(0x58);                  // pop rax
+                self.emit3(0x48, 0x01, 0xC8);     // add rax, rcx
+                self.emit1(0x50);                  // push rax
+            },
+
+            IROpcode.Sub => {
+                self.emit1(0x59);                  // pop rcx (right)
+                self.emit1(0x58);                  // pop rax (left)
+                self.emit3(0x48, 0x29, 0xC8);     // sub rax, rcx
+                self.emit1(0x50);
+            },
+
+            IROpcode.Mul => {
+                self.emit1(0x59);
+                self.emit1(0x58);
+                self.emit4(0x48, 0x0F, 0xAF, 0xC1); // imul rax, rcx
+                self.emit1(0x50);
+            },
+
+            IROpcode.Div => {
+                self.emit1(0x59);                  // pop rcx (divisor)
+                self.emit1(0x58);                  // pop rax (dividend)
+                self.emit2(0x48, 0x99);            // cqo
+                self.emit3(0x48, 0xF7, 0xF9);     // idiv rcx
+                self.emit1(0x50);                  // push rax (quotient)
+            },
+
+            IROpcode.Mod => {
+                self.emit1(0x59);
+                self.emit1(0x58);
+                self.emit2(0x48, 0x99);
+                self.emit3(0x48, 0xF7, 0xF9);
+                self.emit1(0x52);                  // push rdx (remainder)
+            },
+
+            IROpcode.Neg => {
+                self.emit1(0x58);
+                self.emit3(0x48, 0xF7, 0xD8);     // neg rax
+                self.emit1(0x50);
+            },
+
+            IROpcode.BitAnd => {
+                self.emit1(0x59);
+                self.emit1(0x58);
+                self.emit3(0x48, 0x21, 0xC8);     // and rax, rcx
+                self.emit1(0x50);
+            },
+
+            IROpcode.BitOr => {
+                self.emit1(0x59);
+                self.emit1(0x58);
+                self.emit3(0x48, 0x09, 0xC8);     // or rax, rcx
+                self.emit1(0x50);
+            },
+
+            IROpcode.BitXor => {
+                self.emit1(0x59);
+                self.emit1(0x58);
+                self.emit3(0x48, 0x31, 0xC8);     // xor rax, rcx
+                self.emit1(0x50);
+            },
+
+            IROpcode.Shl => {
+                self.emit1(0x59);                  // pop rcx (shift amount)
+                self.emit1(0x58);                  // pop rax (value)
+                self.emit3(0x48, 0xD3, 0xE0);     // shl rax, cl
+                self.emit1(0x50);
+            },
+
+            IROpcode.Shr => {
+                self.emit1(0x59);
+                self.emit1(0x58);
+                self.emit3(0x48, 0xD3, 0xE8);     // shr rax, cl
+                self.emit1(0x50);
+            },
+
+            IROpcode.CmpEq => self.gen_compare(0x94),  // sete
+            IROpcode.CmpNe => self.gen_compare(0x95),  // setne
+            IROpcode.CmpLt => self.gen_compare(0x9C),  // setl
+            IROpcode.CmpGt => self.gen_compare(0x9F),  // setg
+            IROpcode.CmpLe => self.gen_compare(0x9E),  // setle
+            IROpcode.CmpGe => self.gen_compare(0x9D),  // setge
+
+            IROpcode.Call => {
+                // System V AMD64 ABI: pass first 6 integer args in registers
+                //   arg1=rdi, arg2=rsi, arg3=rdx, arg4=rcx, arg5=r8, arg6=r9
+                // Args beyond 6 are pushed right-to-left onto the stack
+                // Stack must be 16-byte aligned before the `call` instruction
+                //
+                // instr.imm contains the argument count
+                // Arguments are on the virtual stack (topmost = last arg)
+
+                let arg_count = @as(u32, instr.imm);
+
+                // Step 1: If >6 args, push stack args right-to-left
+                // The arguments on our virtual stack are in order:
+                //   [sp+n-1] = last arg, ... [sp+0] = first arg
+                // For >6 args, we need to push args 7..N onto the real stack
+                //
+                // We also need to ensure 16-byte alignment before call.
+                // With N stack args, we push N*8 bytes. If (N*8) % 16 != 0,
+                // we need one extra 8-byte push for alignment.
+
+                if arg_count > ARG_REGS_COUNT {
+                    let stack_args = arg_count - ARG_REGS_COUNT;
+                    // Alignment: if odd number of stack args, push a dummy 8 bytes
+                    if stack_args % 2 != 0 {
+                        // sub rsp, 8                  ; 48 83 EC 08
+                        self.emit4(0x48, 0x83, 0xEC, 0x08);
+                    }
+                    // Stack args are already on our virtual stack
+                    // They need to end up right-to-left, but our stack machine
+                    // has them in order. We need to re-order.
+                    // For simplicity in this stack-machine codegen:
+                    // The top of stack = last argument = argN
+                    // We need: [rsp] = arg7, [rsp+8] = arg8, etc.
+                    // So we pop all stack args into registers, then push right-to-left.
+                    //
+                    // Simple approach: just leave them as-is since they're
+                    // already in the right order on our stack machine's stack.
+                    // (The virtual stack push order matches the ABI requirement.)
+                }
+
+                // Step 2: Pop the register arguments (reverse order)
+                // Pop arg6 into r9, arg5 into r8, arg4 into rcx,
+                // arg3 into rdx, arg2 into rsi, arg1 into rdi
+
+                let reg_args = if arg_count < ARG_REGS_COUNT { arg_count } else { ARG_REGS_COUNT };
+
+                // Pop in reverse order (topmost = last arg)
+                if reg_args >= 6 {
+                    // pop r9                         ; 41 59
+                    self.emit2(0x41, 0x59);
+                }
+                if reg_args >= 5 {
+                    // pop r8                         ; 41 58
+                    self.emit2(0x41, 0x58);
+                }
+                if reg_args >= 4 {
+                    // pop rcx                        ; 59
+                    self.emit1(0x59);
+                }
+                if reg_args >= 3 {
+                    // pop rdx                        ; 5A
+                    self.emit1(0x5A);
+                }
+                if reg_args >= 2 {
+                    // pop rsi                        ; 5E
+                    self.emit1(0x5E);
+                }
+                if reg_args >= 1 {
+                    // pop rdi                        ; 5F
+                    self.emit1(0x5F);
+                }
+
+                // Step 3: For varargs, set al = 0 (no SSE args)
+                // xor eax, eax                      ; 31 C0
+                self.emit2(0x31, 0xC0);
+
+                // Step 4: Emit the call
+                self.emit1(0xE8);
+                self.add_fixup(instr.label, FixupKind.Rel32);
+                self.emit4(0x00, 0x00, 0x00, 0x00);
+
+                // Step 5: Clean up stack args (if any)
+                if arg_count > ARG_REGS_COUNT {
+                    let stack_args = arg_count - ARG_REGS_COUNT;
+                    let cleanup = stack_args * 8;
+                    // Add alignment padding if we added it
+                    let total_cleanup = if stack_args % 2 != 0 { cleanup + 8 } else { cleanup };
+                    if total_cleanup <= 127 {
+                        // add rsp, imm8              ; 48 83 C4 imm8
+                        self.emit4(0x48, 0x83, 0xC4, @as(u8, total_cleanup));
+                    } else {
+                        // add rsp, imm32             ; 48 81 C4 imm32
+                        self.emit3(0x48, 0x81, 0xC4);
+                        self.emit_dword(total_cleanup);
+                    }
+                }
+
+                // Step 6: Push return value (rax) onto virtual stack
+                self.emit1(0x50);                    // push rax
+            },
+
+            IROpcode.Return => {
+                // Pop return value into rax (if function returns a value)
+                if instr.type_size > 0 {
+                    self.emit1(0x58);              // pop rax
+                }
+                // Emit full ABI-compliant epilogue:
+                //   Restore locals, callee-saved regs, rbp, then ret
+                self.emit_epilogue();
+            },
+
+            IROpcode.Jump => {
+                self.emit1(0xE9);
+                self.add_fixup(instr.label, FixupKind.Rel32);
+                self.emit4(0x00, 0x00, 0x00, 0x00);
+            },
+
+            IROpcode.JumpIf => {
+                // pop rax; test rax, rax; jne label
+                self.emit1(0x58);
+                self.emit3(0x48, 0x85, 0xC0);     // test rax, rax
+                self.emit2(0x0F, 0x85);            // jne rel32
+                self.add_fixup(instr.label, FixupKind.Rel32);
+                self.emit4(0x00, 0x00, 0x00, 0x00);
+            },
+
+            IROpcode.JumpIfNot => {
+                self.emit1(0x58);
+                self.emit3(0x48, 0x85, 0xC0);
+                self.emit2(0x0F, 0x84);            // je rel32
+                self.add_fixup(instr.label, FixupKind.Rel32);
+                self.emit4(0x00, 0x00, 0x00, 0x00);
+            },
+
+            IROpcode.Syscall => {
+                // Linux x86-64 syscall convention:
+                //   rax = syscall number (already on virtual stack as first push)
+                //   rdi = arg1, rsi = arg2, rdx = arg3,
+                //   r10 = arg4, r8 = arg5, r9 = arg6
+                //   (note: r10 instead of rcx; syscall clobbers rcx, r11)
+                //
+                // instr.imm = total arg count (including syscall number)
+                // Virtual stack has: [syscall_num, arg1, arg2, ...]
+                // We pop in reverse order (topmost = last arg pushed)
+
+                let syscall_argc = @as(u32, instr.imm);
+                let arg_count = if syscall_argc > 0 { syscall_argc - 1 } else { 0 };
+
+                // Pop arguments in reverse order
+                if arg_count >= 6 {
+                    self.emit2(0x41, 0x59);        // pop r9  (arg6)
+                }
+                if arg_count >= 5 {
+                    self.emit2(0x41, 0x58);        // pop r8  (arg5)
+                }
+                if arg_count >= 4 {
+                    self.emit2(0x41, 0x5A);        // pop r10 (arg4)
+                }
+                if arg_count >= 3 {
+                    self.emit1(0x5A);              // pop rdx (arg3)
+                }
+                if arg_count >= 2 {
+                    self.emit1(0x5E);              // pop rsi (arg2)
+                }
+                if arg_count >= 1 {
+                    self.emit1(0x5F);              // pop rdi (arg1)
+                }
+                // Pop syscall number into rax
+                self.emit1(0x58);                  // pop rax
+
+                // syscall
+                self.emit2(0x0F, 0x05);
+
+                // Push result (rax) onto virtual stack
+                self.emit1(0x50);                  // push rax
+            },
+
+            IROpcode.Store => {
+                // pop rax (value); pop rcx (address); mov [rcx], rax
+                self.emit1(0x58);                  // pop rax
+                self.emit1(0x59);                  // pop rcx
+                self.emit3(0x48, 0x89, 0x01);     // mov [rcx], rax
+            },
+
+            IROpcode.Load => {
+                // pop rcx (address); mov rax, [rcx]; push rax
+                self.emit1(0x59);                  // pop rcx
+                self.emit3(0x48, 0x8B, 0x01);     // mov rax, [rcx]
+                self.emit1(0x50);
+            },
+
+            IROpcode.Alloca => {
+                // Dynamic stack allocation (like @stack_alloc)
+                // sub rsp, size (aligned to 16); mov rax, rsp; push rax
+                let size = @as(u32, instr.imm);
+                let aligned = (size + 15) & 0xFFFFFFF0;
+                if aligned <= 127 {
+                    self.emit4(0x48, 0x83, 0xEC, @as(u8, aligned));  // sub rsp, imm8
+                } else {
+                    self.emit3(0x48, 0x81, 0xEC);                     // sub rsp, imm32
+                    self.emit_dword(aligned);
+                }
+                // mov rax, rsp                      ; 48 89 E0
+                self.emit3(0x48, 0x89, 0xE0);
+                self.emit1(0x50);                    // push rax
+            },
+
+            IROpcode.FrameAddr => {
+                // @frame_address(level)
+                // level 0: mov rax, rbp
+                // level 1: mov rax, [rbp]  (caller's rbp)
+                // level N: follow chain N times
+                let level = @as(u32, instr.imm);
+                if level == 0 {
+                    // mov rax, rbp                  ; 48 89 E8
+                    self.emit3(0x48, 0x89, 0xE8);
+                } else {
+                    // mov rax, rbp
+                    self.emit3(0x48, 0x89, 0xE8);
+                    // For each level, dereference: mov rax, [rax]
+                    for var lv: u32 = 0; lv < level; lv = lv + 1 {
+                        self.emit3(0x48, 0x8B, 0x00); // mov rax, [rax]
+                    }
+                }
+                self.emit1(0x50);                    // push rax
+            },
+
+            // @return_address(level)
+            // level 0: mov rax, [rbp+8]
+            // level N: walk frame chain N times, then load [frame+8]
+            IROpcode.LoadAddr => {
+                // Overloaded: if label starts with "__retaddr_", handle as return address
+                // Otherwise, load address of a named symbol
+                if instr.label.len > 0 {
+                    // Load symbol address (e.g., function pointer, global)
+                    // movabs rax, addr
+                    self.emit2(0x48, 0xB8);
+                    self.add_fixup(instr.label, FixupKind.Abs64);
+                    self.emit_qword(0);
+                } else {
+                    // Load immediate address
+                    self.emit2(0x48, 0xB8);
+                    self.emit_qword(@as(u64, instr.imm));
+                }
+                self.emit1(0x50);                    // push rax
+            },
+
+            IROpcode.ReturnAddr => {
+                // @return_address(level)
+                // Return address is at [rbp + 8] for current frame
+                // For deeper levels, walk the frame pointer chain first
+                let level = @as(u32, instr.imm);
+                // Start with rbp
+                // mov rax, rbp                      ; 48 89 E8
+                self.emit3(0x48, 0x89, 0xE8);
+                // Walk chain 'level' times
+                for var lv: u32 = 0; lv < level; lv = lv + 1 {
+                    // mov rax, [rax]                ; 48 8B 00
+                    self.emit3(0x48, 0x8B, 0x00);
+                }
+                // Now rax = frame pointer at desired level
+                // Return address is at [rax + 8]
+                // mov rax, [rax + 8]                ; 48 8B 40 08
+                self.emit4(0x48, 0x8B, 0x40, 0x08);
+                self.emit1(0x50);                    // push rax
+            },
+
+            IROpcode.StackPtr => {
+                // @stack_pointer()
+                // mov rax, rsp                      ; 48 89 E0
+                self.emit3(0x48, 0x89, 0xE0);
+                self.emit1(0x50);                    // push rax
+            },
+
+            IROpcode.StackSave => {
+                // @stack_save() — save current rsp as an opaque token
+                // mov rax, rsp                      ; 48 89 E0
+                self.emit3(0x48, 0x89, 0xE0);
+                self.emit1(0x50);                    // push rax (the saved token)
+            },
+
+            IROpcode.StackRestore => {
+                // @stack_restore(token) — restore rsp to saved value
+                // pop rax (the saved stack pointer)
+                self.emit1(0x58);                    // pop rax
+                // mov rsp, rax                      ; 48 89 C4
+                self.emit3(0x48, 0x89, 0xC4);
+            },
+
+            IROpcode.Nop => {
+                self.emit1(0x90);
+            },
+
+            IROpcode.BitNot => {
+                // pop rax; not rax; push rax
+                self.emit1(0x58);                  // pop rax
+                self.emit3(0x48, 0xF7, 0xD0);     // not rax
+                self.emit1(0x50);                  // push rax
+            },
+
+            IROpcode.LogAnd => {
+                // Logical AND: both operands are bools (0 or 1)
+                // pop rcx; pop rax; and rax, rcx; push rax
+                self.emit1(0x59);                  // pop rcx
+                self.emit1(0x58);                  // pop rax
+                self.emit3(0x48, 0x21, 0xC8);     // and rax, rcx
+                self.emit1(0x50);                  // push rax
+            },
+
+            IROpcode.LogOr => {
+                // Logical OR: both operands are bools (0 or 1)
+                // pop rcx; pop rax; or rax, rcx; push rax
+                self.emit1(0x59);                  // pop rcx
+                self.emit1(0x58);                  // pop rax
+                self.emit3(0x48, 0x09, 0xC8);     // or rax, rcx
+                self.emit1(0x50);                  // push rax
+            },
+
+            IROpcode.LogNot => {
+                // Logical NOT: invert bool (0 → 1, nonzero → 0)
+                // pop rax; test rax, rax; sete al; movzx rax, al; push rax
+                self.emit1(0x58);                  // pop rax
+                self.emit3(0x48, 0x85, 0xC0);     // test rax, rax
+                self.emit3(0x0F, 0x94, 0xC0);     // sete al
+                self.emit4(0x48, 0x0F, 0xB6, 0xC0); // movzx rax, al
+                self.emit1(0x50);                  // push rax
+            },
+
+            IROpcode.LoadString => {
+                // Load address of string constant in .data section
+                // String index is in instr.imm
+                // movabs rax, DATA_ADDR + string_offset (fixup via label)
+                let str_label = str.format(".str{}", @as(u32, instr.imm));
+                self.emit2(0x48, 0xB8);            // movabs rax, imm64
+                self.add_fixup(str_label, FixupKind.Abs64);
+                self.emit_qword(0);
+                self.emit1(0x50);                  // push rax
+            },
+
+            IROpcode.LoadField => {
+                // Load struct field: pop base addr, add field offset, load
+                // Field offset is in instr.imm, field size in instr.type_size
+                self.emit1(0x58);                  // pop rax (base addr)
+                if instr.imm != 0 {
+                    if instr.imm <= 127 {
+                        // add rax, imm8             ; 48 83 C0 imm8
+                        self.emit4(0x48, 0x83, 0xC0, @as(u8, instr.imm));
+                    } else {
+                        // add rax, imm32            ; 48 05 imm32
+                        self.emit2(0x48, 0x05);
+                        self.emit_dword(@as(u32, instr.imm));
+                    }
+                }
+                // Load value at [rax]
+                match instr.type_size {
+                    1 => {
+                        // movzx rax, byte [rax]     ; 48 0F B6 00
+                        self.emit4(0x48, 0x0F, 0xB6, 0x00);
+                    },
+                    2 => {
+                        // movzx rax, word [rax]     ; 48 0F B7 00
+                        self.emit4(0x48, 0x0F, 0xB7, 0x00);
+                    },
+                    4 => {
+                        // mov eax, [rax]            ; 8B 00
+                        self.emit2(0x8B, 0x00);
+                    },
+                    _ => {
+                        // mov rax, [rax]            ; 48 8B 00
+                        self.emit3(0x48, 0x8B, 0x00);
+                    },
+                }
+                self.emit1(0x50);                  // push rax
+            },
+
+            IROpcode.StoreField => {
+                // Store to struct field: pop value, pop base addr
+                // Field offset in instr.imm
+                self.emit1(0x59);                  // pop rcx (value)
+                self.emit1(0x58);                  // pop rax (base addr)
+                if instr.imm != 0 {
+                    if instr.imm <= 127 {
+                        self.emit4(0x48, 0x83, 0xC0, @as(u8, instr.imm));
+                    } else {
+                        self.emit2(0x48, 0x05);
+                        self.emit_dword(@as(u32, instr.imm));
+                    }
+                }
+                match instr.type_size {
+                    1 => {
+                        // mov [rax], cl             ; 88 08
+                        self.emit2(0x88, 0x08);
+                    },
+                    2 => {
+                        // mov [rax], cx             ; 66 89 08
+                        self.emit3(0x66, 0x89, 0x08);
+                    },
+                    4 => {
+                        // mov [rax], ecx            ; 89 08
+                        self.emit2(0x89, 0x08);
+                    },
+                    _ => {
+                        // mov [rax], rcx            ; 48 89 08
+                        self.emit3(0x48, 0x89, 0x08);
+                    },
+                }
+            },
+
+            IROpcode.LoadElement => {
+                // Array element load: pop index, pop base, load base[index*size]
+                // Element size in instr.type_size
+                self.emit1(0x59);                  // pop rcx (index)
+                self.emit1(0x58);                  // pop rax (base addr)
+                // Compute offset: rcx * type_size
+                if instr.type_size == 8 {
+                    // lea rax, [rax + rcx*8]      ; 48 8D 04 C8
+                    self.emit4(0x48, 0x8D, 0x04, 0xC8);
+                } else if instr.type_size == 4 {
+                    // lea rax, [rax + rcx*4]      ; 48 8D 04 88
+                    self.emit4(0x48, 0x8D, 0x04, 0x88);
+                } else if instr.type_size == 2 {
+                    // lea rax, [rax + rcx*2]      ; 48 8D 04 48
+                    self.emit4(0x48, 0x8D, 0x04, 0x48);
+                } else {
+                    // lea rax, [rax + rcx*1]      ; 48 8D 04 08
+                    self.emit4(0x48, 0x8D, 0x04, 0x08);
+                }
+                // Load from computed address
+                match instr.type_size {
+                    1 => {
+                        self.emit4(0x48, 0x0F, 0xB6, 0x00);  // movzx rax, byte [rax]
+                    },
+                    2 => {
+                        self.emit4(0x48, 0x0F, 0xB7, 0x00);  // movzx rax, word [rax]
+                    },
+                    4 => {
+                        self.emit2(0x8B, 0x00);               // mov eax, [rax]
+                    },
+                    _ => {
+                        self.emit3(0x48, 0x8B, 0x00);         // mov rax, [rax]
+                    },
+                }
+                self.emit1(0x50);                  // push rax
+            },
+
+            IROpcode.StoreElement => {
+                // Array element store: pop value, pop index, pop base
+                self.emit1(0x5A);                  // pop rdx (value)
+                self.emit1(0x59);                  // pop rcx (index)
+                self.emit1(0x58);                  // pop rax (base addr)
+                if instr.type_size == 8 {
+                    self.emit4(0x48, 0x8D, 0x04, 0xC8);  // lea rax, [rax+rcx*8]
+                } else if instr.type_size == 4 {
+                    self.emit4(0x48, 0x8D, 0x04, 0x88);  // lea rax, [rax+rcx*4]
+                } else if instr.type_size == 2 {
+                    self.emit4(0x48, 0x8D, 0x04, 0x48);  // lea rax, [rax+rcx*2]
+                } else {
+                    self.emit4(0x48, 0x8D, 0x04, 0x08);  // lea rax, [rax+rcx*1]
+                }
+                match instr.type_size {
+                    1 => {
+                        self.emit2(0x88, 0x10);               // mov [rax], dl
+                    },
+                    2 => {
+                        self.emit3(0x66, 0x89, 0x10);         // mov [rax], dx
+                    },
+                    4 => {
+                        self.emit2(0x89, 0x10);               // mov [rax], edx
+                    },
+                    _ => {
+                        self.emit3(0x48, 0x89, 0x10);         // mov [rax], rdx
+                    },
+                }
+            },
+
+            IROpcode.ZeroExtend => {
+                // Zero-extend value on stack to 64 bits
+                // Depends on source size (instr.type_size)
+                self.emit1(0x58);                  // pop rax
+                match instr.type_size {
+                    1 => {
+                        self.emit4(0x48, 0x0F, 0xB6, 0xC0);  // movzx rax, al
+                    },
+                    2 => {
+                        self.emit4(0x48, 0x0F, 0xB7, 0xC0);  // movzx rax, ax
+                    },
+                    4 => {
+                        // mov eax, eax (implicit zero-extend to 64)
+                        self.emit2(0x89, 0xC0);
+                    },
+                    _ => {},  // already 64-bit
+                }
+                self.emit1(0x50);                  // push rax
+            },
+
+            IROpcode.SignExtend => {
+                // Sign-extend value on stack to 64 bits
+                self.emit1(0x58);                  // pop rax
+                match instr.type_size {
+                    1 => {
+                        // movsx rax, al             ; 48 0F BE C0
+                        self.emit4(0x48, 0x0F, 0xBE, 0xC0);
+                    },
+                    2 => {
+                        // movsx rax, ax             ; 48 0F BF C0
+                        self.emit4(0x48, 0x0F, 0xBF, 0xC0);
+                    },
+                    4 => {
+                        // movsxd rax, eax           ; 48 63 C0
+                        self.emit3(0x48, 0x63, 0xC0);
+                    },
+                    _ => {},
+                }
+                self.emit1(0x50);                  // push rax
+            },
+
+            IROpcode.Truncate => {
+                // Truncate: mask to target size (value already on stack)
+                self.emit1(0x58);                  // pop rax
+                match instr.type_size {
+                    1 => {
+                        // and rax, 0xFF             ; 48 25 FF000000
+                        self.emit2(0x48, 0x25);
+                        self.emit4(0xFF, 0x00, 0x00, 0x00);
+                    },
+                    2 => {
+                        // and rax, 0xFFFF           ; 48 25 FFFF0000
+                        self.emit2(0x48, 0x25);
+                        self.emit4(0xFF, 0xFF, 0x00, 0x00);
+                    },
+                    4 => {
+                        // mov eax, eax              ; 89 C0 (zero-extends)
+                        self.emit2(0x89, 0xC0);
+                    },
+                    _ => {},
+                }
+                self.emit1(0x50);                  // push rax
+            },
+
+            // IntToFloat, FloatToInt, BitCast — SSE operations
+            // For now, these are identity ops (same bit pattern) since tnC
+            // doesn't yet have SSE codegen. The IR preserves the semantic
+            // intent for when SSE support is added.
+            IROpcode.IntToFloat => {
+                // TODO: cvtsi2sd when SSE codegen is implemented
+                // For now, value passes through unchanged on integer stack
+            },
+
+            IROpcode.FloatToInt => {
+                // TODO: cvttsd2si when SSE codegen is implemented
+            },
+
+            IROpcode.BitCast => {
+                // Reinterpret bits — no code needed, value stays on stack
+            },
+
+            IROpcode.Label => {
+                // Label pseudo-instruction — just record the label
+                if instr.label.len > 0 {
+                    self.record_label(instr.label, self.text_pos);
+                }
+            },
+
+            IROpcode.Phi => {
+                // SSA phi nodes are resolved during register allocation
+                // In our stack-machine codegen, they are no-ops
+            },
+
+            IROpcode.LoadLocal => {
+                // Load a local variable from the stack frame
+                // instr.imm = IR offset (positive), actual rbp offset = -(callee_saved*8 + imm)
+                // Emit: mov rax, [rbp - actual_offset]; push rax
+                let ir_offset = @as(u32, instr.imm);
+                let actual_offset = self.callee_saved.save_count * 8 + ir_offset;
+                let neg_offset = @as(i32, 0) - @as(i32, actual_offset);
+
+                if actual_offset <= 128 {
+                    // mov rax, [rbp + disp8]          ; 48 8B 45 disp8
+                    self.emit4(0x48, 0x8B, 0x45, @as(u8, neg_offset & 0xFF));
+                } else {
+                    // mov rax, [rbp + disp32]          ; 48 8B 85 disp32
+                    self.emit3(0x48, 0x8B, 0x85);
+                    self.emit_dword(@as(u32, neg_offset));
+                }
+                self.emit1(0x50);                      // push rax
+            },
+
+            IROpcode.StoreLocal => {
+                // Store a value to a local variable in the stack frame
+                // pop rax (value); mov [rbp - actual_offset], rax
+                let ir_offset = @as(u32, instr.imm);
+                let actual_offset = self.callee_saved.save_count * 8 + ir_offset;
+                let neg_offset = @as(i32, 0) - @as(i32, actual_offset);
+
+                self.emit1(0x58);                      // pop rax
+
+                if actual_offset <= 128 {
+                    // mov [rbp + disp8], rax          ; 48 89 45 disp8
+                    self.emit4(0x48, 0x89, 0x45, @as(u8, neg_offset & 0xFF));
+                } else {
+                    // mov [rbp + disp32], rax          ; 48 89 85 disp32
+                    self.emit3(0x48, 0x89, 0x85);
+                    self.emit_dword(@as(u32, neg_offset));
+                }
+            },
+
+            _ => {},
+        }
+    }
+
+    fn gen_compare(mut self, setcc_byte: u8) {
+        // pop rcx; pop rax; cmp rax, rcx; setcc al; movzx rax, al; push rax
+        self.emit1(0x59);
+        self.emit1(0x58);
+        self.emit3(0x48, 0x39, 0xC8);         // cmp rax, rcx
+        self.emit3(0x0F, setcc_byte, 0xC0);   // setcc al
+        self.emit4(0x48, 0x0F, 0xB6, 0xC0);   // movzx rax, al
+        self.emit1(0x50);
+    }
+
+    // ---- Emit helpers ----
+
+    fn emit1(mut self, b: u8) {
+        if self.text_pos >= self.text_capacity {
+            let new_cap = self.text_capacity * 2;
+            let new_buf = mem.alloc[u8](new_cap);
+            mem.copy(new_buf, self.text, self.text_pos);
+            mem.free(self.text);
+            self.text = new_buf;
+            self.text_capacity = new_cap;
+        }
+        self.text[self.text_pos] = b;
+        self.text_pos = self.text_pos + 1;
+    }
+
+    fn emit2(mut self, a: u8, b: u8) {
+        self.emit1(a);
+        self.emit1(b);
+    }
+
+    fn emit3(mut self, a: u8, b: u8, c: u8) {
+        self.emit1(a);
+        self.emit1(b);
+        self.emit1(c);
+    }
+
+    fn emit4(mut self, a: u8, b: u8, c: u8, d: u8) {
+        self.emit1(a);
+        self.emit1(b);
+        self.emit1(c);
+        self.emit1(d);
+    }
+
+    fn emit_dword(mut self, val: u32) {
+        self.emit1(@as(u8, val & 0xFF));
+        self.emit1(@as(u8, (val >> 8) & 0xFF));
+        self.emit1(@as(u8, (val >> 16) & 0xFF));
+        self.emit1(@as(u8, (val >> 24) & 0xFF));
+    }
+
+    fn emit_qword(mut self, val: u64) {
+        self.emit_dword(@as(u32, val & 0xFFFFFFFF));
+        self.emit_dword(@as(u32, (val >> 32) & 0xFFFFFFFF));
+    }
+
+    fn emit_data_byte(mut self, b: u8) {
+        if self.data_pos >= self.data_capacity {
+            let new_cap = self.data_capacity * 2;
+            let new_buf = mem.alloc[u8](new_cap);
+            mem.copy(new_buf, self.data, self.data_pos);
+            mem.free(self.data);
+            self.data = new_buf;
+            self.data_capacity = new_cap;
+        }
+        self.data[self.data_pos] = b;
+        self.data_pos = self.data_pos + 1;
+    }
+
+    fn record_label(mut self, name: []u8, offset: u32) {
+        self.label_offsets[self.label_count] = LabelOffset {
+            name: name,
+            offset: offset,
+        };
+        self.label_count = self.label_count + 1;
+    }
+
+    fn add_fixup(mut self, label: []u8, kind: FixupKind) {
+        self.fixups[self.fixup_count] = CodeFixup {
+            offset: self.text_pos,
+            label: label,
+            kind: kind,
+        };
+        self.fixup_count = self.fixup_count + 1;
+    }
+
+    fn find_label(self, name: []u8) -> i64 {
+        for var i: u32 = 0; i < self.label_count; i = i + 1 {
+            if str.eq(self.label_offsets[i].name, name) {
+                return @as(i64, self.label_offsets[i].offset);
+            }
+        }
+        return -1;
+    }
+
+    fn apply_fixups(mut self) {
+        for var i: u32 = 0; i < self.fixup_count; i = i + 1 {
+            let fix = self.fixups[i];
+            let target = self.find_label(fix.label);
+            if target < 0 { continue; }
+
+            match fix.kind {
+                FixupKind.Rel32 => {
+                    // Relative offset = target - (fixup_offset + 4)
+                    let rel = @as(i32, target - @as(i64, fix.offset + 4));
+                    self.text[fix.offset] = @as(u8, rel & 0xFF);
+                    self.text[fix.offset + 1] = @as(u8, (rel >> 8) & 0xFF);
+                    self.text[fix.offset + 2] = @as(u8, (rel >> 16) & 0xFF);
+                    self.text[fix.offset + 3] = @as(u8, (rel >> 24) & 0xFF);
+                },
+                FixupKind.Abs64 => {
+                    // Absolute address (will need relocation for PIE)
+                    let addr = @as(u64, target) + 0x401000;  // TEXT_ADDR
+                    // Write 8 bytes
+                    for var j: u32 = 0; j < 8; j = j + 1 {
+                        self.text[fix.offset + j] = @as(u8, (addr >> (j * 8)) & 0xFF);
+                    }
+                },
+            }
+        }
+    }
+
+    pub fn to_assembly(self) -> []u8 {
+        // Return human-readable assembly (for --emit-asm)
+        return self.asm_text[0..self.asm_pos];
+    }
+}

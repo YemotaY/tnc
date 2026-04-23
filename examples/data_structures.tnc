@@ -1,0 +1,178 @@
+// ============================================================================
+// tnC Example — Data Structures
+// ============================================================================
+// Demonstrates structs, enums, generics, traits, and collections.
+
+use std.io;
+use std.mem;
+use std.collections.Vec;
+
+// ---- Struct with methods ----
+
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+impl Point {
+    fn new(x: i64, y: i64) -> Point {
+        return Point { x: x, y: y };
+    }
+
+    fn manhattan_distance(self, other: Point) -> i64 {
+        var dx = self.x - other.x;
+        var dy = self.y - other.y;
+        if dx < 0 { dx = -dx; }
+        if dy < 0 { dy = -dy; }
+        return dx + dy;
+    }
+
+    fn print(self, w: *mut io.Writer) {
+        w.write_byte('(');
+        w.write_i64(self.x);
+        w.write_str(", ");
+        w.write_i64(self.y);
+        w.write_byte(')');
+    }
+}
+
+// ---- Tagged union (enum with data) ----
+
+enum Shape {
+    Circle { radius: i64 },
+    Rectangle { width: i64, height: i64 },
+    Triangle { base: i64, height: i64 },
+}
+
+fn area(s: Shape) -> i64 {
+    match s {
+        Shape.Circle { radius } => {
+            // Approximate: π ≈ 355/113
+            return (355 * radius * radius) / 113;
+        },
+        Shape.Rectangle { width, height } => {
+            return width * height;
+        },
+        Shape.Triangle { base, height } => {
+            return (base * height) / 2;
+        },
+    }
+}
+
+fn shape_name(s: Shape) -> []u8 {
+    match s {
+        Shape.Circle { .. } => return "Circle",
+        Shape.Rectangle { .. } => return "Rectangle",
+        Shape.Triangle { .. } => return "Triangle",
+    }
+}
+
+// ---- Generic linked list ----
+
+struct Node[T] {
+    value: T,
+    next: *mut Node[T],
+}
+
+struct LinkedList[T] {
+    head: *mut Node[T],
+    len: usize,
+}
+
+impl LinkedList[T] {
+    fn new() -> LinkedList[T] {
+        return LinkedList[T] {
+            head: @as(*mut Node[T], 0),
+            len: 0,
+        };
+    }
+
+    fn push_front(mut self, value: T) {
+        let node = mem.alloc[Node[T]](1);
+        node[0] = Node[T] { value: value, next: self.head };
+        self.head = node;
+        self.len = self.len + 1;
+    }
+
+    fn pop_front(mut self) -> Option[T] {
+        if self.head == @as(*mut Node[T], 0) {
+            return Option.None;
+        }
+        let node = self.head;
+        let value = node[0].value;
+        self.head = node[0].next;
+        mem.free(@as(*mut u8, node));
+        self.len = self.len - 1;
+        return Option.Some(value);
+    }
+}
+
+// ---- Main ----
+
+@[export("main")]
+fn main() -> i32 {
+    var w = io.Writer.new(1);
+
+    // Points
+    w.write_str("=== Points ===\n");
+    let p1 = Point.new(3, 4);
+    let p2 = Point.new(7, 1);
+    w.write_str("p1 = ");
+    p1.print(&mut w);
+    w.write_str("\np2 = ");
+    p2.print(&mut w);
+    w.write_str("\nManhattan distance: ");
+    w.write_i64(p1.manhattan_distance(p2));
+    w.write_byte('\n');
+
+    // Shapes
+    w.write_str("\n=== Shapes ===\n");
+    let shapes = [
+        Shape.Circle { radius: 5 },
+        Shape.Rectangle { width: 10, height: 3 },
+        Shape.Triangle { base: 8, height: 6 },
+    ];
+    for var i: usize = 0; i < 3; i = i + 1 {
+        w.write_str(shape_name(shapes[i]));
+        w.write_str(" area = ");
+        w.write_i64(area(shapes[i]));
+        w.write_byte('\n');
+    }
+
+    // Dynamic array
+    w.write_str("\n=== Vec ===\n");
+    var vec = Vec[i64].new();
+    for var i: i64 = 1; i <= 10; i = i + 1 {
+        vec.push(i * i);
+    }
+    w.write_str("Squares: ");
+    for var i: usize = 0; i < vec.len; i = i + 1 {
+        if i > 0 { w.write_str(", "); }
+        w.write_i64(vec.data[i]);
+    }
+    w.write_byte('\n');
+    vec.free();
+
+    // Linked list
+    w.write_str("\n=== LinkedList ===\n");
+    var list = LinkedList[i64].new();
+    list.push_front(30);
+    list.push_front(20);
+    list.push_front(10);
+    w.write_str("List: ");
+    var first = true;
+    loop {
+        match list.pop_front() {
+            Option.Some(val) => {
+                if !first { w.write_str(" -> "); }
+                w.write_i64(val);
+                first = false;
+            },
+            Option.None => break,
+        }
+    }
+    w.write_byte('\n');
+
+    w.flush();
+    return 0;
+}

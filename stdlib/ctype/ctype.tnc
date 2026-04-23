@@ -1,0 +1,102 @@
+// ============================================================================
+// tnC Standard Library — Character Classification (<ctype.h> equivalent)
+// ============================================================================
+// All 16 standard ctype functions. Pure computation, no libc.
+// Operates on unsigned char values (0–255) and EOF (-1).
+// C locale only (ASCII).
+
+mod std.ctype;
+
+// ---- Classification functions ----
+
+// Tests if c is an alphanumeric character (letter or digit)
+pub fn isalnum(c: i32) -> i32 {
+    if isalpha(c) != 0 or isdigit(c) != 0 { return 1; }
+    return 0;
+}
+
+// Tests if c is an alphabetic character
+pub fn isalpha(c: i32) -> i32 {
+    if (c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') { return 1; }
+    return 0;
+}
+
+// Tests if c is a blank character (space or horizontal tab)
+pub fn isblank(c: i32) -> i32 {
+    if c == ' ' or c == '\t' { return 1; }
+    return 0;
+}
+
+// Tests if c is a control character (0x00–0x1F or 0x7F)
+pub fn iscntrl(c: i32) -> i32 {
+    if (c >= 0 and c <= 0x1F) or c == 0x7F { return 1; }
+    return 0;
+}
+
+// Tests if c is a decimal digit (0–9)
+pub fn isdigit(c: i32) -> i32 {
+    if c >= '0' and c <= '9' { return 1; }
+    return 0;
+}
+
+// Tests if c is a printable character other than space
+pub fn isgraph(c: i32) -> i32 {
+    if c > ' ' and c < 0x7F { return 1; }
+    return 0;
+}
+
+// Tests if c is a lowercase letter
+pub fn islower(c: i32) -> i32 {
+    if c >= 'a' and c <= 'z' { return 1; }
+    return 0;
+}
+
+// Tests if c is a printable character (including space)
+pub fn isprint(c: i32) -> i32 {
+    if c >= ' ' and c < 0x7F { return 1; }
+    return 0;
+}
+
+// Tests if c is a punctuation character
+pub fn ispunct(c: i32) -> i32 {
+    if isgraph(c) != 0 and isalnum(c) == 0 { return 1; }
+    return 0;
+}
+
+// Tests if c is a whitespace character
+pub fn isspace(c: i32) -> i32 {
+    if c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == '\f' or c == 0x0B { return 1; }
+    return 0;
+}
+
+// Tests if c is an uppercase letter
+pub fn isupper(c: i32) -> i32 {
+    if c >= 'A' and c <= 'Z' { return 1; }
+    return 0;
+}
+
+// Tests if c is a hexadecimal digit
+pub fn isxdigit(c: i32) -> i32 {
+    if (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F') {
+        return 1;
+    }
+    return 0;
+}
+
+// ---- Conversion functions ----
+
+// Converts uppercase to lowercase
+pub fn tolower(c: i32) -> i32 {
+    if c >= 'A' and c <= 'Z' {
+        return c + 32;
+    }
+    return c;
+}
+
+// Converts lowercase to uppercase
+pub fn toupper(c: i32) -> i32 {
+    if c >= 'a' and c <= 'z' {
+        return c - 32;
+    }
+    return c;
+}

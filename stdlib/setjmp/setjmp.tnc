@@ -1,0 +1,122 @@
+// ============================================================================
+// tnC Standard Library — setjmp (<setjmp.h> equivalent)
+// ============================================================================
+// Non-local jumps. Saves and restores callee-saved registers via inline asm.
+// No libc.
+
+mod std.setjmp;
+
+// ============================================================================
+// jmp_buf — stores all callee-saved registers + rsp + rip
+// ============================================================================
+// Layout (8 slots of 8 bytes = 64 bytes):
+//   [0] = rbx
+//   [1] = rbp
+//   [2] = r12
+//   [3] = r13
+//   [4] = r14
+//   [5] = r15
+//   [6] = rsp (after setjmp returns)
+//   [7] = rip (return address of setjmp caller)
+
+pub struct jmp_buf {
+    regs: [8]u64,
+}
+
+// ============================================================================
+// setjmp — saves context, returns 0
+// ============================================================================
+
+pub fn setjmp(buf: *mut jmp_buf) -> i32 {
+    // Save callee-saved registers
+    // rdi = buf (first argument, System V ABI)
+    asm {
+        "mov [rdi], rbx",
+        "mov [rdi+8], rbp",
+        "mov [rdi+16], r12",
+        "mov [rdi+24], r13",
+        "mov [rdi+32], r14",
+        "mov [rdi+40], r15",
+        // Save RSP — the value it will have after setjmp returns (skip return addr)
+        "lea rax, [rsp+8]",
+        "mov [rdi+48], rax",
+        // Save return address (on top of stack)
+        "mov rax, [rsp]",
+        "mov [rdi+56], rax",
+        // Return 0
+        "xor eax, eax",
+    }
+    return 0;
+}
+
+// ============================================================================
+// longjmp — restores context, causes setjmp to return `val`
+// ============================================================================
+
+pub fn longjmp(buf: *jmp_buf, val: i32) {
+    // rdi = buf, esi = val
+    asm {
+        // Ensure val is at least 1 (per C standard)
+        "test esi, esi",
+        "jnz .Lval_ok",
+        "mov esi, 1",
+        ".Lval_ok:",
+        // Restore callee-saved registers
+        "mov rbx, [rdi]",
+        "mov rbp, [rdi+8]",
+        "mov r12, [rdi+16]",
+        "mov r13, [rdi+24]",
+        "mov r14, [rdi+32]",
+        "mov r15, [rdi+40]",
+        // Restore stack pointer
+        "mov rsp, [rdi+48]",
+        // Set return value
+        "mov eax, esi",
+        // Jump to saved return address
+        "jmp [rdi+56]",
+    }
+}
+
+// ============================================================================
+// sigjmp_buf and sigsetjmp/siglongjmp (POSIX extension)
+// ============================================================================
+
+pub struct sigjmp_buf {
+    jbuf: jmp_buf,
+    save_mask: bool,
+    saved_mask: [16]u64,  // sigset_t
+}
+
+pub fn sigsetjmp(buf: *mut sigjmp_buf, savemask: i32) -> i32 {
+    buf.save_mask = savemask != 0;
+    // Save signal mask if requested (SYS_RT_SIGPROCMASK = 14)
+    if buf.save_mask {
+        // sigprocmask(SIG_BLOCK=0, NULL, &saved_mask)
+        // But we just want to read current mask
+        let null_ptr: u64 = 0;
+        asm {
+            "mov rdi, 0",           // SIG_BLOCK (no-op when set is null)
+            "xor rsi, rsi",         // set = NULL
+            "lea rdx, [rbx+72]",    // &saved_mask (offset past jmp_buf + save_mask + padding)
+            "mov r10, 8",           // sigsetsize
+            "mov rax, 14",          // SYS_RT_SIGPROCMASK
+            "syscall",
+        }
+    }
+    return setjmp(&mut buf.jbuf);
+}
+
+pub fn siglongjmp(buf: *sigjmp_buf, val: i32) {
+    if buf.save_mask {
+        // Restore signal mask
+        asm {
+            "mov rdi, 2",           // SIG_SETMASK
+            "lea rsi, [rbx+72]",    // &saved_mask
+            "xor rdx, rdx",         // oldset = NULL
+            "mov r10, 8",           // sigsetsize
+            "mov rax, 14",          // SYS_RT_SIGPROCMASK
+            "syscall",
+        }
+    }
+    longjmp(&buf.jbuf, val);
+}

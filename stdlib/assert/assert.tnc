@@ -1,0 +1,74 @@
+// ============================================================================
+// tnC Standard Library — Assert (<assert.h> equivalent)
+// ============================================================================
+// Runtime assertion support. No libc.
+
+mod std.assert;
+
+use std.os;
+use std.io;
+
+// ---- assert ----
+// Aborts the program if the condition is false.
+// Prints file/line info if available.
+
+pub fn assert(condition: bool) {
+    if !condition {
+        os.write(os.STDERR, "assertion failed\n".ptr, 17);
+        os.exit(134);
+    }
+}
+
+pub fn assert_msg(condition: bool, msg: []u8) {
+    if !condition {
+        os.write(os.STDERR, "assertion failed: ".ptr, 18);
+        os.write(os.STDERR, msg.ptr, msg.len);
+        os.write(os.STDERR, "\n".ptr, 1);
+        os.exit(134);
+    }
+}
+
+pub fn assert_eq_i64(a: i64, b: i64) {
+    if a != b {
+        var w = io.Writer.new(os.STDERR);
+        w.write_str("assertion failed: ");
+        w.write_i64(a);
+        w.write_str(" != ");
+        w.write_i64(b);
+        w.write_byte('\n');
+        w.flush();
+        os.exit(134);
+    }
+}
+
+pub fn assert_eq_u64(a: u64, b: u64) {
+    if a != b {
+        var w = io.Writer.new(os.STDERR);
+        w.write_str("assertion failed: ");
+        w.write_u64(a);
+        w.write_str(" != ");
+        w.write_u64(b);
+        w.write_byte('\n');
+        w.flush();
+        os.exit(134);
+    }
+}
+
+pub fn assert_ne_i64(a: i64, b: i64) {
+    if a == b {
+        var w = io.Writer.new(os.STDERR);
+        w.write_str("assertion failed: values should differ but both are ");
+        w.write_i64(a);
+        w.write_byte('\n');
+        w.flush();
+        os.exit(134);
+    }
+}
+
+// static_assert is a compile-time concept — represented as a marker
+// The compiler should evaluate the condition at compile time.
+pub fn static_assert(condition: bool, msg: []u8) {
+    // In a fully bootstrapped compiler, this would be a compile-time check.
+    // For now, it's a runtime check that should never fail in correct code.
+    assert_msg(condition, msg);
+}

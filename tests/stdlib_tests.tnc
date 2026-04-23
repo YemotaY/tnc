@@ -1,0 +1,231 @@
+// ============================================================================
+// tnC Test Suite — Standard Library Tests
+// ============================================================================
+
+use std.test;
+use std.str;
+use std.math;
+use std.mem;
+use std.collections.Vec;
+use std.collections.BitSet;
+use std.core.{Option, Result};
+
+// ---- String tests ----
+
+fn test_str() {
+    test.suite("std.str");
+
+    test.check_eq_bool("eq: equal strings", str.eq("hello", "hello"), true);
+    test.check_eq_bool("eq: different strings", str.eq("hello", "world"), false);
+    test.check_eq_bool("eq: different lengths", str.eq("hi", "hello"), false);
+    test.check_eq_bool("eq: empty strings", str.eq("", ""), true);
+
+    test.check_eq_bool("starts_with: true", str.starts_with("hello world", "hello"), true);
+    test.check_eq_bool("starts_with: false", str.starts_with("hello", "world"), false);
+    test.check_eq_bool("starts_with: empty prefix", str.starts_with("hello", ""), true);
+
+    test.check_eq_bool("ends_with: true", str.ends_with("hello world", "world"), true);
+    test.check_eq_bool("ends_with: false", str.ends_with("hello", "world"), false);
+
+    test.check_eq_bool("contains: true", str.contains("hello world", "lo wo"), true);
+    test.check_eq_bool("contains: false", str.contains("hello", "xyz"), false);
+
+    test.check_eq_i64("find: found", str.find("hello world", "world"), 6);
+    test.check_eq_i64("find: not found", str.find("hello", "xyz"), -1);
+    test.check_eq_i64("find_byte: found", str.find_byte("hello", 'l'), 2);
+    test.check_eq_i64("rfind_byte: found", str.rfind_byte("hello", 'l'), 3);
+
+    test.check_eq_bool("is_digit: true", str.is_digit('5'), true);
+    test.check_eq_bool("is_digit: false", str.is_digit('a'), false);
+    test.check_eq_bool("is_alpha: true", str.is_alpha('Z'), true);
+    test.check_eq_bool("is_alpha: false", str.is_alpha('9'), false);
+
+    // Trim
+    test.check_eq_str("trim: spaces", str.trim("  hello  "), "hello");
+    test.check_eq_str("trim: tabs and newlines", str.trim("\t\nhello\n\t"), "hello");
+    test.check_eq_str("trim: no whitespace", str.trim("hello"), "hello");
+
+    // Case conversion
+    test.check_eq_bool("to_upper", str.to_upper('a') == 'A', true);
+    test.check_eq_bool("to_lower", str.to_lower('Z') == 'z', true);
+}
+
+// ---- Math tests ----
+
+fn test_math() {
+    test.suite("std.math");
+
+    test.check_eq_i64("abs_i64: positive", math.abs_i64(42), 42);
+    test.check_eq_i64("abs_i64: negative", math.abs_i64(-42), 42);
+    test.check_eq_i64("abs_i64: zero", math.abs_i64(0), 0);
+
+    test.check_eq_i64("min_i64", math.min_i64(3, 7), 3);
+    test.check_eq_i64("max_i64", math.max_i64(3, 7), 7);
+    test.check_eq_i64("clamp_i64: in range", math.clamp_i64(5, 0, 10), 5);
+    test.check_eq_i64("clamp_i64: below", math.clamp_i64(-5, 0, 10), 0);
+    test.check_eq_i64("clamp_i64: above", math.clamp_i64(15, 0, 10), 10);
+
+    test.check_eq_u64("pow_u64: 2^10", math.pow_u64(2, 10), 1024);
+    test.check_eq_u64("pow_u64: 3^5", math.pow_u64(3, 5), 243);
+    test.check_eq_u64("pow_u64: x^0", math.pow_u64(99, 0), 1);
+
+    test.check_eq_u64("gcd(12, 8)", math.gcd(12, 8), 4);
+    test.check_eq_u64("gcd(100, 75)", math.gcd(100, 75), 25);
+    test.check_eq_u64("lcm(4, 6)", math.lcm(4, 6), 12);
+
+    test.check_eq_bool("is_power_of_two: 1", math.is_power_of_two(1), true);
+    test.check_eq_bool("is_power_of_two: 8", math.is_power_of_two(8), true);
+    test.check_eq_bool("is_power_of_two: 6", math.is_power_of_two(6), false);
+    test.check_eq_u64("next_power_of_two: 5", math.next_power_of_two(5), 8);
+    test.check_eq_u64("next_power_of_two: 8", math.next_power_of_two(8), 8);
+
+    test.check_eq_u64("popcount_u64: 0xFF", @as(u64, math.popcount_u64(0xFF)), 8);
+    test.check_eq_u64("popcount_u64: 0", @as(u64, math.popcount_u64(0)), 0);
+
+    test.check_eq_u64("isqrt: 100", math.isqrt(100), 10);
+    test.check_eq_u64("isqrt: 0", math.isqrt(0), 0);
+    test.check_eq_u64("isqrt: 1", math.isqrt(1), 1);
+
+    test.check_eq_u64("div_ceil(10, 3)", math.div_ceil(10, 3), 4);
+    test.check_eq_u64("div_ceil(9, 3)", math.div_ceil(9, 3), 3);
+
+    test.check_eq_u64("align_up(7, 8)", @as(u64, math.align_up(7, 8)), 8);
+    test.check_eq_u64("align_up(8, 8)", @as(u64, math.align_up(8, 8)), 8);
+    test.check_eq_bool("is_aligned(16, 8)", math.is_aligned(16, 8), true);
+    test.check_eq_bool("is_aligned(13, 8)", math.is_aligned(13, 8), false);
+}
+
+// ---- Memory tests ----
+
+fn test_mem() {
+    test.suite("std.mem");
+
+    // Allocation and free
+    let p = mem.alloc_raw(128);
+    test.check("alloc_raw: non-null", p != @as(*mut u8, 0));
+
+    // Zero
+    mem.zero(p, 128);
+    var all_zero = true;
+    for var i: usize = 0; i < 128; i = i + 1 {
+        if p[i] != 0 { all_zero = false; break; }
+    }
+    test.check("zero: all bytes zero", all_zero);
+
+    // Set
+    mem.set(p, 0xAA, 64);
+    var all_aa = true;
+    for var i: usize = 0; i < 64; i = i + 1 {
+        if p[i] != 0xAA { all_aa = false; break; }
+    }
+    test.check("set: all bytes 0xAA", all_aa);
+
+    // Copy
+    let q = mem.alloc_raw(64);
+    mem.copy(q, p, 64);
+    test.check("copy: equal contents", mem.eq(@as(*u8, q), @as(*u8, p), 64));
+
+    // Compare
+    test.check_eq_i64("compare: equal", @as(i64, mem.compare(@as(*u8, p), @as(*u8, q), 64)), 0);
+
+    // Realloc
+    let r = mem.realloc(q, 64, 256);
+    test.check("realloc: non-null", r != @as(*mut u8, 0));
+
+    mem.free(p);
+    mem.free(r);
+}
+
+// ---- Collection tests ----
+
+fn test_collections() {
+    test.suite("std.collections.Vec");
+
+    var v = Vec[i64].new();
+    test.check("Vec: new is empty", v.is_empty());
+    test.check_eq_u64("Vec: new len is 0", @as(u64, v.len), 0);
+
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    test.check_eq_u64("Vec: push len", @as(u64, v.len), 3);
+    test.check_eq_bool("Vec: not empty after push", v.is_empty(), false);
+
+    match v.get(0) {
+        Option.Some(val) => test.check_eq_i64("Vec: get(0)", val, 10),
+        Option.None => test.check("Vec: get(0)", false),
+    }
+    match v.get(2) {
+        Option.Some(val) => test.check_eq_i64("Vec: get(2)", val, 30),
+        Option.None => test.check("Vec: get(2)", false),
+    }
+    match v.get(99) {
+        Option.Some(_) => test.check("Vec: get(99) is None", false),
+        Option.None => test.check("Vec: get(99) is None", true),
+    }
+
+    match v.pop() {
+        Option.Some(val) => test.check_eq_i64("Vec: pop", val, 30),
+        Option.None => test.check("Vec: pop", false),
+    }
+    test.check_eq_u64("Vec: len after pop", @as(u64, v.len), 2);
+
+    v.reverse();
+    match v.first() {
+        Option.Some(val) => test.check_eq_i64("Vec: first after reverse", val, 20),
+        Option.None => test.check("Vec: first", false),
+    }
+
+    v.clear();
+    test.check("Vec: clear makes empty", v.is_empty());
+    v.free();
+
+    // BitSet
+    test.suite("std.collections.BitSet");
+    var bs = BitSet.new(128);
+    test.check_eq_bool("BitSet: initial bit is 0", bs.test(0), false);
+    bs.set(42);
+    test.check_eq_bool("BitSet: set bit 42", bs.test(42), true);
+    test.check_eq_bool("BitSet: other bits still 0", bs.test(41), false);
+    bs.clear(42);
+    test.check_eq_bool("BitSet: cleared bit 42", bs.test(42), false);
+    bs.free();
+}
+
+// ---- Option / Result tests ----
+
+fn test_core() {
+    test.suite("std.core.Option");
+
+    let some_val: Option[i64] = Option.Some(42);
+    let none_val: Option[i64] = Option.None;
+
+    test.check("Option: Some is_some", some_val.is_some());
+    test.check("Option: None is_none", none_val.is_none());
+    test.check_eq_i64("Option: unwrap", some_val.unwrap(), 42);
+    test.check_eq_i64("Option: unwrap_or Some", some_val.unwrap_or(0), 42);
+    test.check_eq_i64("Option: unwrap_or None", none_val.unwrap_or(99), 99);
+
+    test.suite("std.core.Result");
+
+    let ok_val: Result[i64, []u8] = Result.Ok(100);
+    let err_val: Result[i64, []u8] = Result.Err("oops");
+
+    test.check("Result: Ok is_ok", ok_val.is_ok());
+    test.check("Result: Err is_err", err_val.is_err());
+    test.check_eq_i64("Result: unwrap Ok", ok_val.unwrap(), 100);
+    test.check_eq_i64("Result: unwrap_or Ok", ok_val.unwrap_or(0), 100);
+    test.check_eq_i64("Result: unwrap_or Err", err_val.unwrap_or(-1), -1);
+}
+
+// ---- Main ----
+
+@[export("main")]
+fn main() -> i32 {
+    test_str();
+    test_math();
+    test_mem();
+    test_collections();
+    test_core();
+    return test.summary();
+}

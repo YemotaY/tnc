@@ -1,0 +1,896 @@
+// ============================================================================
+// tnC Test Suite — ABI Conformance Tests
+// ============================================================================
+// Tests for System V AMD64 ABI equivalence:
+//   - Calling convention (register argument passing)
+//   - Callee-saved register preservation
+//   - Stack alignment (16-byte before call)
+//   - Many-argument calls (>6 args → stack)
+//   - Deep recursion (frame chain integrity)
+//   - Stack builtins (@frame_address, @return_address, @stack_pointer, etc.)
+//   - Struct passing/return conventions
+//   - Stack guard page (overflow detection)
+//
+// See docs/spec/abi.md for the complete specification.
+
+use std.test;
+use std.os;
+use std.mem;
+
+// ============================================================================
+// 1. Register Argument Passing (System V AMD64: rdi, rsi, rdx, rcx, r8, r9)
+// ============================================================================
+
+fn identity_1(a: i64) -> i64 {
+    return a;
+}
+
+fn identity_2(a: i64, b: i64) -> i64 {
+    return b;
+}
+
+fn identity_3(a: i64, b: i64, c: i64) -> i64 {
+    return c;
+}
+
+fn identity_4(a: i64, b: i64, c: i64, d: i64) -> i64 {
+    return d;
+}
+
+fn identity_5(a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 {
+    return e;
+}
+
+fn identity_6(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+    return f;
+}
+
+fn sum_6(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+    return a + b + c + d + e + f;
+}
+
+fn test_register_args() {
+    test.suite("ABI: Register Argument Passing");
+
+    // Each arg in its correct register (rdi, rsi, rdx, rcx, r8, r9)
+    test.check_eq_i64("arg1 (rdi)", identity_1(11), 11);
+    test.check_eq_i64("arg2 (rsi)", identity_2(11, 22), 22);
+    test.check_eq_i64("arg3 (rdx)", identity_3(11, 22, 33), 33);
+    test.check_eq_i64("arg4 (rcx)", identity_4(11, 22, 33, 44), 44);
+    test.check_eq_i64("arg5 (r8)", identity_5(11, 22, 33, 44, 55), 55);
+    test.check_eq_i64("arg6 (r9)", identity_6(11, 22, 33, 44, 55, 66), 66);
+
+    // Sum of all 6 register args
+    test.check_eq_i64("sum 6 reg args", sum_6(1, 2, 3, 4, 5, 6), 21);
+}
+
+// ============================================================================
+// 2. Stack Arguments (args 7+ pushed right-to-left)
+// ============================================================================
+
+fn sum_7(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64) -> i64 {
+    return a + b + c + d + e + f + g;
+}
+
+fn sum_8(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {
+    return a + b + c + d + e + f + g + h;
+}
+
+fn get_arg7(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64) -> i64 {
+    return g;
+}
+
+fn get_arg8(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {
+    return h;
+}
+
+fn sum_10(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64,
+          a6: i64, a7: i64, a8: i64, a9: i64, a10: i64) -> i64 {
+    return a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10;
+}
+
+fn test_stack_args() {
+    test.suite("ABI: Stack Arguments (>6 args)");
+
+    // 7th arg should be on stack
+    test.check_eq_i64("7th arg via stack", get_arg7(1, 2, 3, 4, 5, 6, 77), 77);
+    test.check_eq_i64("8th arg via stack", get_arg8(1, 2, 3, 4, 5, 6, 7, 88), 88);
+
+    test.check_eq_i64("sum of 7 args", sum_7(1, 2, 3, 4, 5, 6, 7), 28);
+    test.check_eq_i64("sum of 8 args", sum_8(1, 2, 3, 4, 5, 6, 7, 8), 36);
+    test.check_eq_i64("sum of 10 args", sum_10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10), 55);
+
+    // Test with specific values to catch register/stack mixups
+    test.check_eq_i64("specific 7 args",
+        sum_7(100, 200, 300, 400, 500, 600, 700), 2800);
+    test.check_eq_i64("specific 8 args",
+        sum_8(0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80), 0x240);
+}
+
+// ============================================================================
+// 3. Return Values
+// ============================================================================
+
+fn return_i64() -> i64 {
+    return 0x123456789ABCDEF0;
+}
+
+fn return_u8() -> u8 {
+    return 0xFF;
+}
+
+fn return_bool_true() -> bool {
+    return true;
+}
+
+fn return_bool_false() -> bool {
+    return false;
+}
+
+fn return_void() {
+    // No return value
+}
+
+fn test_return_values() {
+    test.suite("ABI: Return Values");
+
+    test.check_eq_i64("return i64", return_i64(), 0x123456789ABCDEF0);
+    test.check_eq_u64("return u8", @as(u64, return_u8()), 0xFF);
+    test.check_eq_bool("return true", return_bool_true(), true);
+    test.check_eq_bool("return false", return_bool_false(), false);
+
+    // Void function should return without issue
+    return_void();
+    test.check("void return", true);
+}
+
+// ============================================================================
+// 4. Callee-Saved Register Preservation
+// ============================================================================
+// rbx, r12, r13, r14, r15 must be preserved across calls.
+// We test this by setting known values, calling a function, then checking.
+
+fn clobber_all_caller_saved(x: i64) -> i64 {
+    // This function uses many temporaries to pressure the register allocator.
+    // The caller-saved registers (rax, rcx, rdx, rsi, rdi, r8-r11) will be
+    // clobbered by the computation.
+    var result: i64 = x;
+    result = result * 3 + 7;
+    result = result * 5 - 13;
+    result = result * 11 + 29;
+    result = result * 2 - 1;
+    return result;
+}
+
+fn uses_callee_saved(a: i64, b: i64) -> i64 {
+    // This function should use callee-saved registers for long-lived values.
+    // After calling clobber_all_caller_saved, 'a' and 'b' must still be intact.
+    let intermediate = clobber_all_caller_saved(a);
+    // If 'b' was in a callee-saved reg, it survives the call
+    return b + intermediate;
+}
+
+fn nested_calls(n: i64) -> i64 {
+    // Multiple nested calls to ensure callee-saved regs survive the chain
+    if n <= 0 { return 0; }
+    let a = n * 100;
+    let b = clobber_all_caller_saved(n);
+    let c = nested_calls(n - 1);
+    // 'a' must still be n*100 even after two calls clobbered everything
+    return a + b + c;
+}
+
+fn test_callee_saved() {
+    test.suite("ABI: Callee-Saved Register Preservation");
+
+    // Basic test: value survives across a call
+    test.check_eq_i64("value survives call", uses_callee_saved(5, 42),
+                       42 + clobber_all_caller_saved(5));
+
+    // Nested recursive calls
+    let result = nested_calls(3);
+    // nested_calls(3) = 300 + clobber(3) + nested_calls(2)
+    // nested_calls(2) = 200 + clobber(2) + nested_calls(1)
+    // nested_calls(1) = 100 + clobber(1) + nested_calls(0)
+    // nested_calls(0) = 0
+    let c1 = clobber_all_caller_saved(1);
+    let c2 = clobber_all_caller_saved(2);
+    let c3 = clobber_all_caller_saved(3);
+    let expected = 300 + c3 + 200 + c2 + 100 + c1;
+    test.check_eq_i64("nested callee-saved", result, expected);
+}
+
+// ============================================================================
+// 5. Stack Alignment (16-byte aligned before `call`)
+// ============================================================================
+
+fn check_alignment() -> bool {
+    // @stack_pointer() should be 16-byte aligned within a function
+    // (after prologue adjusts it)
+    let sp = @stack_pointer();
+    return (sp % 16) == 0;
+}
+
+fn check_alignment_after_alloc() -> bool {
+    var x: i64 = 42;  // force a local variable allocation
+    let sp = @stack_pointer();
+    return (sp % 16) == 0;
+}
+
+fn check_alignment_nested() -> bool {
+    // Call a function — rsp must be 16-byte aligned before the call
+    let aligned = check_alignment();
+    return aligned;
+}
+
+fn test_stack_alignment() {
+    test.suite("ABI: Stack Alignment (16-byte)");
+
+    test.check("rsp aligned in function", check_alignment());
+    test.check("rsp aligned after local alloc", check_alignment_after_alloc());
+    test.check("rsp aligned in nested call", check_alignment_nested());
+}
+
+// ============================================================================
+// 6. Deep Recursion (frame chain integrity)
+// ============================================================================
+
+fn fibonacci_deep(n: u64) -> u64 {
+    if n <= 1 { return n; }
+    return fibonacci_deep(n - 1) + fibonacci_deep(n - 2);
+}
+
+fn depth_counter(n: i64) -> i64 {
+    if n <= 0 { return 0; }
+    return 1 + depth_counter(n - 1);
+}
+
+fn test_deep_recursion() {
+    test.suite("ABI: Deep Recursion");
+
+    // Fibonacci stress tests the frame chain
+    test.check_eq_u64("fib(15)", fibonacci_deep(15), 610);
+    test.check_eq_u64("fib(20)", fibonacci_deep(20), 6765);
+
+    // Deep linear recursion (tests stack doesn't corrupt)
+    test.check_eq_i64("depth 100", depth_counter(100), 100);
+    test.check_eq_i64("depth 1000", depth_counter(1000), 1000);
+
+    // Very deep recursion (tests guard page doesn't false-trigger)
+    test.check_eq_i64("depth 10000", depth_counter(10000), 10000);
+}
+
+// ============================================================================
+// 7. Stack Builtins
+// ============================================================================
+
+fn test_frame_address() {
+    test.suite("Stack Builtin: @frame_address");
+
+    let fp = @frame_address(0);
+    // Frame pointer should be non-zero (we're not in _start)
+    test.check("@frame_address(0) != 0", fp != 0);
+
+    // Frame pointer should be 16-byte aligned (after push rbp; mov rbp, rsp)
+    test.check("@frame_address(0) aligned", (fp % 16) == 0);
+
+    // Caller's frame should also be valid
+    let caller_fp = @frame_address(1);
+    test.check("@frame_address(1) != 0", caller_fp != 0);
+
+    // Caller's fp should be higher address (stack grows down)
+    test.check("caller frame > current frame", caller_fp > fp);
+}
+
+fn get_return_address() -> usize {
+    return @return_address(0);
+}
+
+fn test_return_address() {
+    test.suite("Stack Builtin: @return_address");
+
+    let ra = get_return_address();
+    // Return address should be non-zero
+    test.check("@return_address(0) != 0", ra != 0);
+
+    // Should be in the text segment (above 0x401000 per our linker)
+    test.check("return addr in text segment", ra >= 0x401000);
+}
+
+fn test_stack_pointer() {
+    test.suite("Stack Builtin: @stack_pointer");
+
+    let sp = @stack_pointer();
+    // Stack pointer should be non-zero
+    test.check("@stack_pointer() != 0", sp != 0);
+
+    // Stack pointer should be 16-byte aligned
+    test.check("@stack_pointer() aligned", (sp % 16) == 0);
+
+    // Stack pointer should be in a reasonable range
+    // On Linux, the initial stack is near the top of user space
+    test.check("sp > 0x10000", sp > 0x10000);
+}
+
+fn test_stack_alloc() {
+    test.suite("Stack Builtin: @stack_alloc");
+
+    // Allocate some stack space
+    let buf = @stack_alloc(64);
+    // Should return a non-null pointer
+    test.check("@stack_alloc(64) != null", buf != @as(*mut u8, 0));
+
+    // The allocation should be 16-byte aligned
+    let addr = @as(usize, buf);
+    test.check("@stack_alloc aligned", (addr % 16) == 0);
+
+    // We should be able to write to and read from the allocation
+    buf[0] = 0xAA;
+    buf[63] = 0xBB;
+    test.check_eq_u64("write/read stack alloc[0]", @as(u64, buf[0]), 0xAA);
+    test.check_eq_u64("write/read stack alloc[63]", @as(u64, buf[63]), 0xBB);
+}
+
+fn test_stack_save_restore() {
+    test.suite("Stack Builtin: @stack_save / @stack_restore");
+
+    let sp_before = @stack_pointer();
+    let saved = @stack_save();
+
+    // Allocate some stack space
+    let buf1 = @stack_alloc(256);
+    buf1[0] = 0x42;
+
+    let sp_during = @stack_pointer();
+    // Stack should have moved down
+    test.check("sp moved after alloc", sp_during < sp_before);
+
+    // Restore stack
+    @stack_restore(saved);
+
+    let sp_after = @stack_pointer();
+    // Stack should be back where it was (approximately — save token is the sp)
+    // The save/restore pair should reclaim the alloca space
+    test.check("sp restored", sp_after >= sp_before - 16);
+}
+
+// ============================================================================
+// 8. Struct Passing (small structs in registers)
+// ============================================================================
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+struct Pair64 {
+    a: i64,
+    b: i64,
+}
+
+fn make_point(x: i32, y: i32) -> Point {
+    return Point { x: x, y: y };
+}
+
+fn add_points(p1: Point, p2: Point) -> Point {
+    return Point { x: p1.x + p2.x, y: p1.y + p2.y };
+}
+
+fn point_sum(p: Point) -> i32 {
+    return p.x + p.y;
+}
+
+fn swap_pair(p: Pair64) -> Pair64 {
+    return Pair64 { a: p.b, b: p.a };
+}
+
+fn test_struct_passing() {
+    test.suite("ABI: Struct Passing");
+
+    let p = make_point(10, 20);
+    test.check_eq_i64("struct return: x", @as(i64, p.x), 10);
+    test.check_eq_i64("struct return: y", @as(i64, p.y), 20);
+
+    let sum = point_sum(p);
+    test.check_eq_i64("struct param", @as(i64, sum), 30);
+
+    let p2 = add_points(make_point(1, 2), make_point(3, 4));
+    test.check_eq_i64("struct param+return: x", @as(i64, p2.x), 4);
+    test.check_eq_i64("struct param+return: y", @as(i64, p2.y), 6);
+
+    // 16-byte struct (fits in 2 registers: rdi + rsi or rax + rdx)
+    let pair = Pair64 { a: 100, b: 200 };
+    let swapped = swap_pair(pair);
+    test.check_eq_i64("16-byte struct swap: a", swapped.a, 200);
+    test.check_eq_i64("16-byte struct swap: b", swapped.b, 100);
+}
+
+// ============================================================================
+// 9. Mixed Argument Types
+// ============================================================================
+
+fn mixed_args(a: u8, b: i32, c: u64, d: bool, e: i64, f: u32) -> i64 {
+    var result: i64 = @as(i64, a);
+    result = result + @as(i64, b);
+    result = result + @as(i64, c);
+    result = result + if d { 1 } else { 0 };
+    result = result + e;
+    result = result + @as(i64, f);
+    return result;
+}
+
+fn test_mixed_args() {
+    test.suite("ABI: Mixed Argument Types");
+
+    let result = mixed_args(10, 20, 30, true, 40, 50);
+    test.check_eq_i64("mixed 6 args", result, 151); // 10+20+30+1+40+50
+}
+
+// ============================================================================
+// 10. Syscall Convention (r10 for arg4, not rcx)
+// ============================================================================
+
+fn test_syscall_convention() {
+    test.suite("ABI: Syscall Convention");
+
+    // Test that syscalls work correctly (r10 used for arg4)
+    // getpid() is a simple syscall that should always succeed
+    let pid = os.getpid();
+    test.check("getpid > 0", pid > 0);
+
+    // Test write syscall (3 args: fd, buf, len)
+    let msg = ""; // empty write to test 3-arg syscall
+    let ret = os.write(os.STDOUT, msg.ptr, 0);
+    test.check("write(stdout, \"\", 0) >= 0", ret >= 0);
+
+    // Test mmap (6-arg syscall — exercises r10, r8, r9)
+    let page = os.mmap(0, 4096, os.PROT_READ | os.PROT_WRITE,
+                        os.MAP_PRIVATE | os.MAP_ANONYMOUS, -1, 0);
+    test.check("mmap succeeded", page != @as(u64, -1));
+
+    if page != @as(u64, -1) {
+        // Write to the mapped page
+        let p = @as(*mut u8, page);
+        p[0] = 0x42;
+        test.check_eq_u64("mmap write/read", @as(u64, p[0]), 0x42);
+
+        // Unmap
+        let ret2 = os.munmap(page, 4096);
+        test.check_eq_i64("munmap success", @as(i64, ret2), 0);
+    }
+}
+
+// ============================================================================
+// 11. Frame Chain Verification
+// ============================================================================
+
+fn frame_chain_depth() -> i64 {
+    // Walk the frame chain and count frames
+    var depth: i64 = 0;
+    var fp = @frame_address(0);
+
+    // Walk until we hit the zero rbp from _start (xor rbp, rbp)
+    while fp != 0 and depth < 100 {
+        fp = @as(usize, @as(*usize, fp).*);  // fp = [fp] (read saved rbp)
+        depth = depth + 1;
+    }
+
+    return depth;
+}
+
+fn test_frame_chain() {
+    test.suite("ABI: Frame Chain Verification");
+
+    let depth = frame_chain_depth();
+    // Should have at least 2 frames: main -> test_frame_chain -> frame_chain_depth
+    test.check("frame chain depth >= 2", depth >= 2);
+
+    // The outermost frame should terminate (rbp = 0 from _start)
+    let fp0 = @frame_address(0);
+    test.check("frame pointer non-zero", fp0 != 0);
+}
+
+// ============================================================================
+// Entry Point
+// ============================================================================
+
+// ============================================================================
+// 12. Callee-Saved Stress: All 5 callee-saved registers
+// ============================================================================
+
+fn heavy_callee_saved(a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 {
+    // Force usage of multiple callee-saved registers by keeping many
+    // live values across a call
+    let v1 = a * 3;
+    let v2 = b * 5;
+    let v3 = c * 7;
+    let v4 = d * 11;
+    let v5 = e * 13;
+    // Call clobbers all caller-saved registers
+    let waste = clobber_all_caller_saved(a);
+    // All v1..v5 must survive the call (in callee-saved regs or stack)
+    return v1 + v2 + v3 + v4 + v5 + waste;
+}
+
+fn test_callee_saved_stress() {
+    test.suite("ABI: Callee-Saved Stress (all 5 regs)");
+
+    let result = heavy_callee_saved(1, 2, 3, 4, 5);
+    let w = clobber_all_caller_saved(1);
+    // v1=3, v2=10, v3=21, v4=44, v5=65 => sum=143 + w
+    test.check_eq_i64("5 callee-saved values survive", result, 143 + w);
+}
+
+// ============================================================================
+// 13. Alignment: call with many stack args (odd count)
+// ============================================================================
+
+fn sum_9(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64,
+         a6: i64, a7: i64, a8: i64, a9: i64) -> i64 {
+    return a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9;
+}
+
+fn sum_11(a1: i64, a2: i64, a3: i64, a4: i64, a5: i64,
+          a6: i64, a7: i64, a8: i64, a9: i64, a10: i64, a11: i64) -> i64 {
+    return a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11;
+}
+
+fn test_many_args_alignment() {
+    test.suite("ABI: Many-Args Stack Alignment");
+
+    // 9 args = 6 reg + 3 stack (odd stack args → needs alignment padding)
+    test.check_eq_i64("sum 9 args (odd stack)", sum_9(1, 2, 3, 4, 5, 6, 7, 8, 9), 45);
+
+    // 11 args = 6 reg + 5 stack (odd stack args)
+    test.check_eq_i64("sum 11 args (odd stack)", sum_11(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11), 66);
+
+    // 10 args = 6 reg + 4 stack (even stack args — no padding)
+    test.check_eq_i64("sum 10 args (even stack)", sum_10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10), 55);
+
+    // Nested call with many args: alignment must be preserved through nesting
+    let inner = sum_7(10, 20, 30, 40, 50, 60, 70);
+    let outer = sum_8(1, 2, 3, 4, 5, 6, 7, inner);
+    test.check_eq_i64("nested many-arg calls", outer, 28 + 280);
+}
+
+// ============================================================================
+// 14. Return address sanity across call chain
+// ============================================================================
+
+fn get_ra_nested() -> usize {
+    // Return address should point into the caller
+    return @return_address(0);
+}
+
+fn test_return_address_chain() {
+    test.suite("ABI: Return Address Chain");
+
+    let ra1 = get_ra_nested();
+    let ra2 = get_ra_nested();
+    // Both calls should return to nearby addresses (same call site)
+    // They must both be in the text segment
+    test.check("ra1 in text", ra1 >= 0x401000);
+    test.check("ra2 in text", ra2 >= 0x401000);
+    // Both should be similar (same function, different calls just a few bytes apart)
+    let diff = if ra1 > ra2 { ra1 - ra2 } else { ra2 - ra1 };
+    test.check("ra calls nearby", diff < 256);
+}
+
+// ============================================================================
+// 15. Stack alloc alignment guarantee
+// ============================================================================
+
+fn test_stack_alloc_alignment() {
+    test.suite("ABI: Stack Alloc Alignment Guarantee");
+
+    // Multiple stack_alloc calls must each return 16-byte aligned
+    let buf1 = @stack_alloc(7);    // odd size
+    let buf2 = @stack_alloc(33);   // not power of 2
+    let buf3 = @stack_alloc(128);  // power of 2
+
+    test.check("alloc(7) aligned", (@as(usize, buf1) % 16) == 0);
+    test.check("alloc(33) aligned", (@as(usize, buf2) % 16) == 0);
+    test.check("alloc(128) aligned", (@as(usize, buf3) % 16) == 0);
+
+    // Allocations should not overlap
+    let a1 = @as(usize, buf1);
+    let a2 = @as(usize, buf2);
+    let a3 = @as(usize, buf3);
+    test.check("alloc no overlap 1-2", a1 != a2);
+    test.check("alloc no overlap 2-3", a2 != a3);
+    test.check("alloc no overlap 1-3", a1 != a3);
+}
+
+// ============================================================================
+// 16. Boundary: zero-arg and single-arg functions
+// ============================================================================
+
+fn zero_args() -> i64 {
+    return 42;
+}
+
+fn single_arg(x: i64) -> i64 {
+    return x * 2;
+}
+
+fn test_boundary_args() {
+    test.suite("ABI: Boundary Arg Counts");
+
+    test.check_eq_i64("zero args", zero_args(), 42);
+    test.check_eq_i64("single arg", single_arg(21), 42);
+    test.check_eq_i64("identity passthrough", identity_1(999), 999);
+}
+
+// ============================================================================
+// 17. Large immediate values in args
+// ============================================================================
+
+fn test_large_immediates() {
+    test.suite("ABI: Large Immediate Values");
+
+    test.check_eq_i64("max i32", identity_1(2147483647), 2147483647);
+    test.check_eq_i64("min i32", identity_1(-2147483648), -2147483648);
+    test.check_eq_i64("large u64 via i64", identity_1(0x7FFFFFFFFFFFFFFF), 0x7FFFFFFFFFFFFFFF);
+    test.check_eq_i64("negative", identity_1(-1), -1);
+}
+
+// ============================================================================
+// 18. Control Flow: If/Else
+// ============================================================================
+
+fn abs_value(x: i64) -> i64 {
+    if x < 0 {
+        return 0 - x;
+    } else {
+        return x;
+    }
+}
+
+fn clamp(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo {
+        return lo;
+    } else if x > hi {
+        return hi;
+    } else {
+        return x;
+    }
+}
+
+fn max_of_three(a: i64, b: i64, c: i64) -> i64 {
+    var result: i64 = a;
+    if b > result {
+        result = b;
+    }
+    if c > result {
+        result = c;
+    }
+    return result;
+}
+
+fn test_if_else() {
+    test.suite("Control Flow: If/Else");
+
+    test.check_eq_i64("abs(5)", abs_value(5), 5);
+    test.check_eq_i64("abs(-5)", abs_value(-5), 5);
+    test.check_eq_i64("abs(0)", abs_value(0), 0);
+
+    test.check_eq_i64("clamp(5, 0, 10)", clamp(5, 0, 10), 5);
+    test.check_eq_i64("clamp(-3, 0, 10)", clamp(-3, 0, 10), 0);
+    test.check_eq_i64("clamp(15, 0, 10)", clamp(15, 0, 10), 10);
+
+    test.check_eq_i64("max(1,2,3)", max_of_three(1, 2, 3), 3);
+    test.check_eq_i64("max(3,1,2)", max_of_three(3, 1, 2), 3);
+    test.check_eq_i64("max(2,3,1)", max_of_three(2, 3, 1), 3);
+}
+
+// ============================================================================
+// 19. Control Flow: While Loop
+// ============================================================================
+
+fn sum_to_n(n: i64) -> i64 {
+    var sum: i64 = 0;
+    var i: i64 = 1;
+    while i <= n {
+        sum = sum + i;
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn factorial(n: i64) -> i64 {
+    var result: i64 = 1;
+    var i: i64 = 2;
+    while i <= n {
+        result = result * i;
+        i = i + 1;
+    }
+    return result;
+}
+
+fn count_bits(n: u64) -> i64 {
+    var count: i64 = 0;
+    var val: u64 = n;
+    while val != 0 {
+        count = count + @as(i64, val & 1);
+        val = val >> 1;
+    }
+    return count;
+}
+
+fn test_while_loop() {
+    test.suite("Control Flow: While Loop");
+
+    test.check_eq_i64("sum 1..10", sum_to_n(10), 55);
+    test.check_eq_i64("sum 1..100", sum_to_n(100), 5050);
+    test.check_eq_i64("sum 1..0", sum_to_n(0), 0);
+
+    test.check_eq_i64("factorial(1)", factorial(1), 1);
+    test.check_eq_i64("factorial(5)", factorial(5), 120);
+    test.check_eq_i64("factorial(10)", factorial(10), 3628800);
+
+    test.check_eq_i64("popcount(0)", count_bits(0), 0);
+    test.check_eq_i64("popcount(0xFF)", count_bits(0xFF), 8);
+    test.check_eq_i64("popcount(0x55)", count_bits(0x55), 4);
+}
+
+// ============================================================================
+// 20. Control Flow: For Loop (C-style)
+// ============================================================================
+
+fn for_sum(n: i64) -> i64 {
+    var sum: i64 = 0;
+    for var i: i64 = 1; i <= n; i = i + 1 {
+        sum = sum + i;
+    }
+    return sum;
+}
+
+fn for_nested_sum(rows: i64, cols: i64) -> i64 {
+    var total: i64 = 0;
+    for var r: i64 = 0; r < rows; r = r + 1 {
+        for var c: i64 = 0; c < cols; c = c + 1 {
+            total = total + 1;
+        }
+    }
+    return total;
+}
+
+fn test_for_loop() {
+    test.suite("Control Flow: For Loop");
+
+    test.check_eq_i64("for sum 1..10", for_sum(10), 55);
+    test.check_eq_i64("for sum 1..100", for_sum(100), 5050);
+    test.check_eq_i64("nested 3x4", for_nested_sum(3, 4), 12);
+    test.check_eq_i64("nested 10x10", for_nested_sum(10, 10), 100);
+}
+
+// ============================================================================
+// 21. Control Flow: Variable Assignment
+// ============================================================================
+
+fn swap_vars(a: i64, b: i64) -> i64 {
+    var x: i64 = a;
+    var y: i64 = b;
+    var tmp: i64 = x;
+    x = y;
+    y = tmp;
+    return x * 1000 + y;
+}
+
+fn accumulate(n: i64) -> i64 {
+    var acc: i64 = 0;
+    var i: i64 = 0;
+    while i < n {
+        acc = acc + i * i;
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn test_variable_assignment() {
+    test.suite("Control Flow: Variable Assignment");
+
+    test.check_eq_i64("swap(10, 20)", swap_vars(10, 20), 20010);
+    test.check_eq_i64("swap(1, 2)", swap_vars(1, 2), 2001);
+
+    // accumulate: sum of squares 0..n-1
+    // 0^2 + 1^2 + 2^2 + 3^2 + 4^2 = 0+1+4+9+16 = 30
+    test.check_eq_i64("sum squares 0..4", accumulate(5), 30);
+    test.check_eq_i64("sum squares 0..0", accumulate(0), 0);
+}
+
+// ============================================================================
+// 22. Control Flow: Break/Continue
+// ============================================================================
+
+fn find_first_div(n: i64, divisor: i64) -> i64 {
+    // Find first multiple of divisor up to n
+    var i: i64 = 1;
+    while i <= n {
+        if i % divisor == 0 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn sum_skip_multiples(n: i64, skip: i64) -> i64 {
+    // Sum 1..n, skipping multiples of 'skip'
+    var sum: i64 = 0;
+    var i: i64 = 1;
+    while i <= n {
+        if i % skip == 0 {
+            i = i + 1;
+            continue;
+        }
+        sum = sum + i;
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn early_exit_sum(n: i64, limit: i64) -> i64 {
+    // Sum 1..n but stop when sum exceeds limit
+    var sum: i64 = 0;
+    var i: i64 = 1;
+    while i <= n {
+        sum = sum + i;
+        if sum > limit {
+            break;
+        }
+        i = i + 1;
+    }
+    return sum;
+}
+
+fn test_break_continue() {
+    test.suite("Control Flow: Break/Continue");
+
+    test.check_eq_i64("first div by 3", find_first_div(10, 3), 3);
+    test.check_eq_i64("first div by 7", find_first_div(10, 7), 7);
+    test.check_eq_i64("first div by 11", find_first_div(10, 11), -1);
+
+    // Sum 1..10 skipping multiples of 3: 1+2+4+5+7+8+10 = 37
+    test.check_eq_i64("sum skip 3s", sum_skip_multiples(10, 3), 37);
+
+    // Sum 1..100 but stop when sum > 50: 1+2+..+10 = 55 > 50
+    test.check_eq_i64("early exit sum", early_exit_sum(100, 50), 55);
+}
+
+pub fn main() -> i32 {
+    test.begin("tnC ABI Conformance Tests");
+
+    test_register_args();
+    test_stack_args();
+    test_return_values();
+    test_callee_saved();
+    test_stack_alignment();
+    test_deep_recursion();
+    test_frame_address();
+    test_return_address();
+    test_stack_pointer();
+    test_stack_alloc();
+    test_stack_save_restore();
+    test_struct_passing();
+    test_mixed_args();
+    test_syscall_convention();
+    test_frame_chain();
+
+    // New production hardening tests
+    test_callee_saved_stress();
+    test_many_args_alignment();
+    test_return_address_chain();
+    test_stack_alloc_alignment();
+    test_boundary_args();
+    test_large_immediates();
+
+    // Control flow tests
+    test_if_else();
+    test_while_loop();
+    test_for_loop();
+    test_variable_assignment();
+    test_break_continue();
+
+    return test.finish();
+}

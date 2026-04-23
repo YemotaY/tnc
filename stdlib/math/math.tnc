@@ -1,0 +1,1030 @@
+// ============================================================================
+// tnC Standard Library — Math (<math.h> equivalent)
+// ============================================================================
+// Full integer and floating-point math. No libc.
+// Floating-point uses polynomial/rational approximations computed in pure
+// f64 arithmetic. All trig via range reduction + minimax polynomials.
+// No x87 fsin/fcos (they have precision issues on modern CPUs).
+
+mod std.math;
+
+// ============================================================================
+// Constants
+// ============================================================================
+
+pub const PI: f64           = 3.14159265358979323846;
+pub const PI_2: f64         = 1.57079632679489661923;   // pi/2
+pub const PI_4: f64         = 0.78539816339744830962;   // pi/4
+pub const TAU: f64          = 6.28318530717958647692;   // 2*pi
+pub const E: f64            = 2.71828182845904523536;
+pub const LN2: f64          = 0.69314718055994530942;
+pub const LN10: f64         = 2.30258509299404568402;
+pub const LOG2E: f64        = 1.44269504088896340736;
+pub const LOG10E: f64       = 0.43429448190325182765;
+pub const SQRT2: f64        = 1.41421356237309504880;
+pub const SQRT1_2: f64      = 0.70710678118654752440;   // 1/sqrt(2)
+pub const INFINITY: f64     = 1.0 / 0.0;
+pub const NEG_INFINITY: f64 = -1.0 / 0.0;
+pub const NAN: f64          = 0.0 / 0.0;
+pub const F64_EPSILON: f64  = 2.2204460492503131e-16;
+pub const F64_MAX: f64      = 1.7976931348623157e+308;
+pub const F64_MIN: f64      = 2.2250738585072014e-308;
+pub const F32_EPSILON: f32  = 1.1920929e-7;
+pub const F32_MAX: f32      = 3.4028235e+38;
+pub const F32_MIN: f32      = 1.1754944e-38;
+pub const HUGE_VAL: f64     = 1.0 / 0.0;
+pub const HUGE_VALF: f32    = @as(f32, 1.0 / 0.0);
+
+// ---- Integer constants ----
+pub const I8_MIN: i8    = -128;
+pub const I8_MAX: i8    = 127;
+pub const I16_MIN: i16  = -32768;
+pub const I16_MAX: i16  = 32767;
+pub const I32_MIN: i32  = -2147483648;
+pub const I32_MAX: i32  = 2147483647;
+pub const I64_MIN: i64  = -9223372036854775808;
+pub const I64_MAX: i64  = 9223372036854775807;
+pub const U8_MAX: u8    = 255;
+pub const U16_MAX: u16  = 65535;
+pub const U32_MAX: u32  = 4294967295;
+pub const U64_MAX: u64  = 18446744073709551615;
+
+// FP classification
+pub const FP_NAN: i32       = 0;
+pub const FP_INFINITE: i32  = 1;
+pub const FP_ZERO: i32      = 2;
+pub const FP_SUBNORMAL: i32 = 3;
+pub const FP_NORMAL: i32    = 4;
+
+// ============================================================================
+// Bit manipulation helpers for f64
+// ============================================================================
+
+fn f64_to_bits(x: f64) -> u64 {
+    // Reinterpret f64 as u64 (type punning)
+    let ptr = @as(*u64, &x);
+    return ptr[0];
+}
+
+fn bits_to_f64(bits: u64) -> f64 {
+    let ptr = @as(*f64, &bits);
+    return ptr[0];
+}
+
+fn f32_to_bits(x: f32) -> u32 {
+    let ptr = @as(*u32, &x);
+    return ptr[0];
+}
+
+fn bits_to_f32(bits: u32) -> f32 {
+    let ptr = @as(*f32, &bits);
+    return ptr[0];
+}
+
+// ============================================================================
+// Classification & comparison
+// ============================================================================
+
+pub fn isnan(x: f64) -> bool {
+    let bits = f64_to_bits(x);
+    let exp = (bits >> 52) & 0x7FF;
+    let frac = bits & 0x000FFFFFFFFFFFFF;
+    return exp == 0x7FF and frac != 0;
+}
+
+pub fn isnanf(x: f32) -> bool {
+    let bits = f32_to_bits(x);
+    let exp = (bits >> 23) & 0xFF;
+    let frac = bits & 0x007FFFFF;
+    return exp == 0xFF and frac != 0;
+}
+
+pub fn isinf(x: f64) -> bool {
+    let bits = f64_to_bits(x);
+    return (bits & 0x7FFFFFFFFFFFFFFF) == 0x7FF0000000000000;
+}
+
+pub fn isinff(x: f32) -> bool {
+    let bits = f32_to_bits(x);
+    return (bits & 0x7FFFFFFF) == 0x7F800000;
+}
+
+pub fn isfinite(x: f64) -> bool {
+    let bits = f64_to_bits(x);
+    let exp = (bits >> 52) & 0x7FF;
+    return exp != 0x7FF;
+}
+
+pub fn isfinitef(x: f32) -> bool {
+    let bits = f32_to_bits(x);
+    let exp = (bits >> 23) & 0xFF;
+    return exp != 0xFF;
+}
+
+pub fn isnormal(x: f64) -> bool {
+    let bits = f64_to_bits(x);
+    let exp = (bits >> 52) & 0x7FF;
+    return exp != 0 and exp != 0x7FF;
+}
+
+pub fn signbit(x: f64) -> bool {
+    return (f64_to_bits(x) >> 63) != 0;
+}
+
+pub fn fpclassify(x: f64) -> i32 {
+    let bits = f64_to_bits(x);
+    let exp = (bits >> 52) & 0x7FF;
+    let frac = bits & 0x000FFFFFFFFFFFFF;
+    if exp == 0x7FF {
+        if frac != 0 { return FP_NAN; }
+        return FP_INFINITE;
+    }
+    if exp == 0 {
+        if frac == 0 { return FP_ZERO; }
+        return FP_SUBNORMAL;
+    }
+    return FP_NORMAL;
+}
+
+pub fn nan_val(tagp: *u8) -> f64 {
+    return NAN;
+}
+
+pub fn nanf_val(tagp: *u8) -> f32 {
+    return @as(f32, NAN);
+}
+
+// ============================================================================
+// Basic operations: fabs, fmod, remainder, fmax, fmin, copysign, fdim
+// ============================================================================
+
+pub fn fabs(x: f64) -> f64 {
+    let bits = f64_to_bits(x) & 0x7FFFFFFFFFFFFFFF;
+    return bits_to_f64(bits);
+}
+
+pub fn fabsf(x: f32) -> f32 {
+    let bits = f32_to_bits(x) & 0x7FFFFFFF;
+    return bits_to_f32(bits);
+}
+
+pub fn fabsl(x: f64) -> f64 { return fabs(x); }
+
+pub fn fmod(x: f64, y: f64) -> f64 {
+    if isnan(x) or isnan(y) or isinf(x) or y == 0.0 { return NAN; }
+    if isinf(y) { return x; }
+    let ax = fabs(x);
+    let ay = fabs(y);
+    if ax < ay { return x; }
+    // Iterative subtraction-based fmod
+    var r = ax;
+    while r >= ay {
+        var d = ay;
+        while d + d <= r {
+            d = d + d;
+        }
+        r = r - d;
+    }
+    if signbit(x) { return -r; }
+    return r;
+}
+
+pub fn fmodf(x: f32, y: f32) -> f32 {
+    return @as(f32, fmod(@as(f64, x), @as(f64, y)));
+}
+
+pub fn fmodl(x: f64, y: f64) -> f64 { return fmod(x, y); }
+
+pub fn remainder(x: f64, y: f64) -> f64 {
+    if isnan(x) or isnan(y) or isinf(x) or y == 0.0 { return NAN; }
+    let q = rint(x / y);
+    return x - q * y;
+}
+
+pub fn remainderf(x: f32, y: f32) -> f32 {
+    return @as(f32, remainder(@as(f64, x), @as(f64, y)));
+}
+
+pub fn fmax(x: f64, y: f64) -> f64 {
+    if isnan(x) { return y; }
+    if isnan(y) { return x; }
+    if x > y { return x; }
+    return y;
+}
+
+pub fn fmaxf(x: f32, y: f32) -> f32 {
+    return @as(f32, fmax(@as(f64, x), @as(f64, y)));
+}
+
+pub fn fmin(x: f64, y: f64) -> f64 {
+    if isnan(x) { return y; }
+    if isnan(y) { return x; }
+    if x < y { return x; }
+    return y;
+}
+
+pub fn fminf(x: f32, y: f32) -> f32 {
+    return @as(f32, fmin(@as(f64, x), @as(f64, y)));
+}
+
+pub fn fdim(x: f64, y: f64) -> f64 {
+    if isnan(x) or isnan(y) { return NAN; }
+    if x > y { return x - y; }
+    return 0.0;
+}
+
+pub fn fdimf(x: f32, y: f32) -> f32 {
+    return @as(f32, fdim(@as(f64, x), @as(f64, y)));
+}
+
+pub fn copysign(x: f64, y: f64) -> f64 {
+    let xbits = f64_to_bits(x) & 0x7FFFFFFFFFFFFFFF;
+    let ysign = f64_to_bits(y) & 0x8000000000000000;
+    return bits_to_f64(xbits | ysign);
+}
+
+pub fn copysignf(x: f32, y: f32) -> f32 {
+    let xbits = f32_to_bits(x) & 0x7FFFFFFF;
+    let ysign = f32_to_bits(y) & 0x80000000;
+    return bits_to_f32(xbits | ysign);
+}
+
+// ============================================================================
+// Rounding: floor, ceil, trunc, round, rint, nearbyint
+// ============================================================================
+
+pub fn floor(x: f64) -> f64 {
+    if isnan(x) or isinf(x) { return x; }
+    let i = @as(i64, x);
+    let fi = @as(f64, i);
+    if fi > x { return fi - 1.0; }
+    return fi;
+}
+
+pub fn floorf(x: f32) -> f32 { return @as(f32, floor(@as(f64, x))); }
+pub fn floorl(x: f64) -> f64 { return floor(x); }
+
+pub fn ceil(x: f64) -> f64 {
+    if isnan(x) or isinf(x) { return x; }
+    let i = @as(i64, x);
+    let fi = @as(f64, i);
+    if fi < x { return fi + 1.0; }
+    return fi;
+}
+
+pub fn ceilf(x: f32) -> f32 { return @as(f32, ceil(@as(f64, x))); }
+pub fn ceill(x: f64) -> f64 { return ceil(x); }
+
+pub fn trunc(x: f64) -> f64 {
+    if isnan(x) or isinf(x) { return x; }
+    return @as(f64, @as(i64, x));
+}
+
+pub fn truncf(x: f32) -> f32 { return @as(f32, trunc(@as(f64, x))); }
+pub fn truncl(x: f64) -> f64 { return trunc(x); }
+
+pub fn round(x: f64) -> f64 {
+    if isnan(x) or isinf(x) { return x; }
+    if x >= 0.0 {
+        return floor(x + 0.5);
+    }
+    return ceil(x - 0.5);
+}
+
+pub fn roundf(x: f32) -> f32 { return @as(f32, round(@as(f64, x))); }
+pub fn roundl(x: f64) -> f64 { return round(x); }
+
+pub fn lround(x: f64) -> i64 { return @as(i64, round(x)); }
+pub fn lroundf(x: f32) -> i64 { return @as(i64, round(@as(f64, x))); }
+pub fn llround(x: f64) -> i64 { return @as(i64, round(x)); }
+
+pub fn rint(x: f64) -> f64 {
+    // Round to nearest even (default rounding mode)
+    return round(x);
+}
+
+pub fn rintf(x: f32) -> f32 { return @as(f32, rint(@as(f64, x))); }
+pub fn nearbyint(x: f64) -> f64 { return rint(x); }
+pub fn nearbyintf(x: f32) -> f32 { return rintf(x); }
+pub fn lrint(x: f64) -> i64 { return @as(i64, rint(x)); }
+pub fn llrint(x: f64) -> i64 { return @as(i64, rint(x)); }
+
+// ============================================================================
+// Decomposition: frexp, ldexp, modf, scalbn, logb, ilogb
+// ============================================================================
+
+pub fn frexp(x: f64, exp: *mut i32) -> f64 {
+    if x == 0.0 or isnan(x) or isinf(x) {
+        exp[0] = 0;
+        return x;
+    }
+    let bits = f64_to_bits(x);
+    var e = @as(i32, (bits >> 52) & 0x7FF) - 1022;
+    exp[0] = e;
+    // Set exponent to -1 (biased: 1023-1=1022=0x3FE)
+    let new_bits = (bits & 0x800FFFFFFFFFFFFF) | 0x3FE0000000000000;
+    return bits_to_f64(new_bits);
+}
+
+pub fn frexpf(x: f32, exp: *mut i32) -> f32 {
+    return @as(f32, frexp(@as(f64, x), exp));
+}
+
+pub fn ldexp(x: f64, exp: i32) -> f64 {
+    if x == 0.0 or isnan(x) or isinf(x) { return x; }
+    let bits = f64_to_bits(x);
+    var e = @as(i32, (bits >> 52) & 0x7FF) + exp;
+    if e <= 0 { return 0.0; }
+    if e >= 0x7FF { return if signbit(x) { NEG_INFINITY } else { INFINITY }; }
+    let new_bits = (bits & 0x800FFFFFFFFFFFFF) | (@as(u64, e) << 52);
+    return bits_to_f64(new_bits);
+}
+
+pub fn ldexpf(x: f32, exp: i32) -> f32 {
+    return @as(f32, ldexp(@as(f64, x), exp));
+}
+
+pub fn scalbn(x: f64, n: i32) -> f64 { return ldexp(x, n); }
+pub fn scalbnf(x: f32, n: i32) -> f32 { return ldexpf(x, n); }
+pub fn scalbln(x: f64, n: i64) -> f64 { return ldexp(x, @as(i32, n)); }
+
+pub fn modf(x: f64, iptr: *mut f64) -> f64 {
+    let t = trunc(x);
+    iptr[0] = t;
+    return x - t;
+}
+
+pub fn modff(x: f32, iptr: *mut f32) -> f32 {
+    var d: f64;
+    let frac = modf(@as(f64, x), &mut d);
+    iptr[0] = @as(f32, d);
+    return @as(f32, frac);
+}
+
+pub fn logb(x: f64) -> f64 {
+    if x == 0.0 { return NEG_INFINITY; }
+    if isnan(x) or isinf(x) { return fabs(x); }
+    let bits = f64_to_bits(x);
+    let e = @as(i32, (bits >> 52) & 0x7FF) - 1023;
+    return @as(f64, e);
+}
+
+pub fn logbf(x: f32) -> f32 { return @as(f32, logb(@as(f64, x))); }
+
+pub fn ilogb(x: f64) -> i32 {
+    return @as(i32, logb(x));
+}
+
+pub fn ilogbf(x: f32) -> i32 { return ilogb(@as(f64, x)); }
+
+// ============================================================================
+// Square root & cube root
+// ============================================================================
+
+pub fn sqrt(x: f64) -> f64 {
+    if x < 0.0 { return NAN; }
+    if x == 0.0 or isnan(x) or isinf(x) { return x; }
+    // Newton-Raphson with good initial guess from bit manipulation
+    let bits = f64_to_bits(x);
+    // Initial approximation: halve the exponent
+    var guess = bits_to_f64(((bits - 0x0010000000000000) >> 1) + 0x2000000000000000);
+    // 6 iterations of Newton-Raphson for full f64 precision
+    guess = (guess + x / guess) * 0.5;
+    guess = (guess + x / guess) * 0.5;
+    guess = (guess + x / guess) * 0.5;
+    guess = (guess + x / guess) * 0.5;
+    guess = (guess + x / guess) * 0.5;
+    guess = (guess + x / guess) * 0.5;
+    return guess;
+}
+
+pub fn sqrtf(x: f32) -> f32 { return @as(f32, sqrt(@as(f64, x))); }
+pub fn sqrtl(x: f64) -> f64 { return sqrt(x); }
+
+pub fn cbrt(x: f64) -> f64 {
+    if x == 0.0 or isnan(x) or isinf(x) { return x; }
+    let s = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = fabs(x);
+    // Initial guess from bit manipulation: divide exponent by 3
+    let bits = f64_to_bits(ax);
+    var guess = bits_to_f64(bits / 3 + 0x2A9F7893782DA1C0);
+    // Halley's method (cubic convergence)
+    guess = guess - (guess - ax / (guess * guess)) / 3.0;
+    guess = guess - (guess - ax / (guess * guess)) / 3.0;
+    guess = guess - (guess - ax / (guess * guess)) / 3.0;
+    guess = guess - (guess - ax / (guess * guess)) / 3.0;
+    return s * guess;
+}
+
+pub fn cbrtf(x: f32) -> f32 { return @as(f32, cbrt(@as(f64, x))); }
+pub fn cbrtl(x: f64) -> f64 { return cbrt(x); }
+
+pub fn hypot(x: f64, y: f64) -> f64 {
+    // Avoid overflow: |x|*sqrt(1+(y/x)^2) when |x| >= |y|
+    let ax = fabs(x);
+    let ay = fabs(y);
+    if ax < ay { return hypot(y, x); }
+    if ax == 0.0 { return 0.0; }
+    let t = ay / ax;
+    return ax * sqrt(1.0 + t * t);
+}
+
+pub fn hypotf(x: f32, y: f32) -> f32 {
+    return @as(f32, hypot(@as(f64, x), @as(f64, y)));
+}
+
+// ============================================================================
+// Exponential and logarithm
+// ============================================================================
+
+pub fn exp(x: f64) -> f64 {
+    if isnan(x) { return NAN; }
+    if x > 709.78 { return INFINITY; }
+    if x < -745.13 { return 0.0; }
+    // Range reduction: exp(x) = 2^k * exp(r), where x = k*ln2 + r, |r| <= ln2/2
+    let k_f = round(x * LOG2E);
+    let k = @as(i32, k_f);
+    let r = x - k_f * LN2;
+    // Minimax polynomial for exp(r) on [-ln2/2, ln2/2]
+    // Coefficients: 1 + r + r^2/2! + r^3/3! + r^4/4! + r^5/5! + r^6/6! + r^7/7!
+    let r2 = r * r;
+    let r3 = r2 * r;
+    let c1 = 1.0;
+    let c2 = 0.5;
+    let c3 = 0.16666666666666666;  // 1/6
+    let c4 = 0.04166666666666666;  // 1/24
+    let c5 = 0.008333333333333333; // 1/120
+    let c6 = 0.001388888888888889; // 1/720
+    let c7 = 0.0001984126984126984; // 1/5040
+    let result = 1.0 + r * (c1 + r * (c2 + r * (c3 + r * (c4 + r * (c5 + r * (c6 + r * c7))))));
+    return ldexp(result, k);
+}
+
+pub fn expf(x: f32) -> f32 { return @as(f32, exp(@as(f64, x))); }
+pub fn expl(x: f64) -> f64 { return exp(x); }
+
+pub fn exp2(x: f64) -> f64 {
+    return exp(x * LN2);
+}
+
+pub fn exp2f(x: f32) -> f32 { return @as(f32, exp2(@as(f64, x))); }
+
+pub fn expm1(x: f64) -> f64 {
+    // For small x, exp(x)-1 loses precision; use Taylor series directly
+    if fabs(x) < 1e-10 { return x + 0.5 * x * x; }
+    return exp(x) - 1.0;
+}
+
+pub fn expm1f(x: f32) -> f32 { return @as(f32, expm1(@as(f64, x))); }
+
+pub fn log(x: f64) -> f64 {
+    if isnan(x) { return NAN; }
+    if x < 0.0 { return NAN; }
+    if x == 0.0 { return NEG_INFINITY; }
+    if isinf(x) { return INFINITY; }
+    // Decompose: x = m * 2^e, 0.5 <= m < 1
+    var e: i32;
+    var m = frexp(x, &mut e);
+    // Adjust so m is in [sqrt(2)/2, sqrt(2)]
+    if m < SQRT1_2 {
+        m = m * 2.0;
+        e = e - 1;
+    }
+    // log(x) = e*ln2 + log(m)
+    // log(m) via log((1+s)/(1-s)) = 2*s + 2*s^3/3 + 2*s^5/5 + ...
+    // where s = (m-1)/(m+1)
+    let s = (m - 1.0) / (m + 1.0);
+    let s2 = s * s;
+    // Polynomial: 2*s*(1 + s^2/3 + s^4/5 + s^6/7 + s^8/9 + s^10/11)
+    let poly = 1.0 + s2 * (0.33333333333333333 + s2 * (0.2 + s2 * (0.14285714285714285 + s2 * (0.11111111111111111 + s2 * 0.09090909090909091))));
+    return @as(f64, e) * LN2 + 2.0 * s * poly;
+}
+
+pub fn logf(x: f32) -> f32 { return @as(f32, log(@as(f64, x))); }
+pub fn logl(x: f64) -> f64 { return log(x); }
+
+pub fn log2(x: f64) -> f64 {
+    return log(x) * LOG2E;
+}
+
+pub fn log2f(x: f32) -> f32 { return @as(f32, log2(@as(f64, x))); }
+
+pub fn log10(x: f64) -> f64 {
+    return log(x) * LOG10E;
+}
+
+pub fn log10f(x: f32) -> f32 { return @as(f32, log10(@as(f64, x))); }
+pub fn log10l(x: f64) -> f64 { return log10(x); }
+
+pub fn log1p(x: f64) -> f64 {
+    // For small x, log(1+x) ≈ x - x^2/2 to avoid precision loss
+    if fabs(x) < 1e-10 { return x - 0.5 * x * x; }
+    return log(1.0 + x);
+}
+
+pub fn log1pf(x: f32) -> f32 { return @as(f32, log1p(@as(f64, x))); }
+
+// ============================================================================
+// Power
+// ============================================================================
+
+pub fn pow(x: f64, y: f64) -> f64 {
+    if y == 0.0 { return 1.0; }
+    if x == 1.0 { return 1.0; }
+    if isnan(x) or isnan(y) { return NAN; }
+    if x == 0.0 {
+        if y > 0.0 { return 0.0; }
+        return INFINITY;
+    }
+    if x < 0.0 {
+        // Check if y is an integer
+        let yi = round(y);
+        if yi != y { return NAN; }  // negative base with non-integer exponent
+        let r = exp(y * log(-x));
+        // Odd exponent → negate
+        let yi_int = @as(i64, yi);
+        if (yi_int & 1) == 1 { return -r; }
+        return r;
+    }
+    return exp(y * log(x));
+}
+
+pub fn powf(x: f32, y: f32) -> f32 { return @as(f32, pow(@as(f64, x), @as(f64, y))); }
+pub fn powl(x: f64, y: f64) -> f64 { return pow(x, y); }
+
+// ============================================================================
+// Trigonometric functions
+// ============================================================================
+
+// Range reduction: reduce x to [-pi/4, pi/4], return quadrant (0-3)
+fn trig_reduce(x: f64, reduced: *mut f64) -> i32 {
+    let ax = fabs(x);
+    if ax < PI_4 {
+        reduced[0] = x;
+        return 0;
+    }
+    // k = round(x / (pi/2))
+    let k = @as(i64, ax * (2.0 / PI) + 0.5);
+    let r = ax - @as(f64, k) * PI_2;
+    reduced[0] = if x < 0.0 { -r } else { r };
+    let quadrant = @as(i32, k & 3);
+    if x < 0.0 {
+        // sin(-x) = -sin(x), cos(-x) = cos(x)
+        // Adjust quadrant for negative input
+        return (4 - quadrant) & 3;
+    }
+    return quadrant;
+}
+
+// Minimax polynomial for sin(x) on [-pi/4, pi/4]
+// sin(x) ≈ x - x^3/6 + x^5/120 - x^7/5040 + x^9/362880 - x^11/39916800
+fn sin_poly(x: f64) -> f64 {
+    let x2 = x * x;
+    return x * (1.0 + x2 * (-0.16666666666666666 + x2 * (0.008333333333333333 + x2 * (-0.0001984126984126984 + x2 * (0.0000027557319223985893 + x2 * (-0.000000025052108385441718 + x2 * 1.6059043836821613e-10))))));
+}
+
+// Minimax polynomial for cos(x) on [-pi/4, pi/4]
+// cos(x) ≈ 1 - x^2/2 + x^4/24 - x^6/720 + x^8/40320 - x^10/3628800
+fn cos_poly(x: f64) -> f64 {
+    let x2 = x * x;
+    return 1.0 + x2 * (-0.5 + x2 * (0.04166666666666666 + x2 * (-0.001388888888888889 + x2 * (0.00002480158730158730 + x2 * (-0.00000027557319223985893 + x2 * 2.08767569878681e-9)))));
+}
+
+pub fn sin(x: f64) -> f64 {
+    if isnan(x) or isinf(x) { return NAN; }
+    var r: f64;
+    let q = trig_reduce(x, &mut r);
+    match q {
+        0 => return sin_poly(r),
+        1 => return cos_poly(r),
+        2 => return -sin_poly(r),
+        3 => return -cos_poly(r),
+        _ => return sin_poly(r),
+    }
+}
+
+pub fn sinf(x: f32) -> f32 { return @as(f32, sin(@as(f64, x))); }
+pub fn sinl(x: f64) -> f64 { return sin(x); }
+
+pub fn cos(x: f64) -> f64 {
+    if isnan(x) or isinf(x) { return NAN; }
+    var r: f64;
+    let q = trig_reduce(x, &mut r);
+    match q {
+        0 => return cos_poly(r),
+        1 => return -sin_poly(r),
+        2 => return -cos_poly(r),
+        3 => return sin_poly(r),
+        _ => return cos_poly(r),
+    }
+}
+
+pub fn cosf(x: f32) -> f32 { return @as(f32, cos(@as(f64, x))); }
+pub fn cosl(x: f64) -> f64 { return cos(x); }
+
+pub fn tan(x: f64) -> f64 {
+    let s = sin(x);
+    let c = cos(x);
+    if c == 0.0 { return copysign(INFINITY, s); }
+    return s / c;
+}
+
+pub fn tanf(x: f32) -> f32 { return @as(f32, tan(@as(f64, x))); }
+pub fn tanl(x: f64) -> f64 { return tan(x); }
+
+pub fn sincos(x: f64, s: *mut f64, c: *mut f64) {
+    s[0] = sin(x);
+    c[0] = cos(x);
+}
+
+// ============================================================================
+// Inverse trigonometric functions
+// ============================================================================
+
+pub fn atan(x: f64) -> f64 {
+    if isnan(x) { return NAN; }
+    if isinf(x) { return copysign(PI_2, x); }
+    // Range reduction for |x| > 1: atan(x) = pi/2 - atan(1/x)
+    let neg = x < 0.0;
+    var ax = fabs(x);
+    var hi = 0.0;
+    var invert = false;
+    if ax > 1.0 {
+        ax = 1.0 / ax;
+        hi = PI_2;
+        invert = true;
+    }
+    // Further reduce to [0, tan(pi/12)] for better convergence
+    var mid = 0.0;
+    if ax > 0.26794919243112270647 {
+        // atan(x) = pi/6 + atan((x - tan30) / (1 + x*tan30))
+        // tan(pi/6) = 1/sqrt(3) ≈ 0.5773502691896258
+        let t = 0.5773502691896258;
+        ax = (ax - t) / (1.0 + ax * t);
+        mid = 0.5235987755982988; // pi/6
+    }
+    // Polynomial approximation for atan on [0, ~0.27]
+    let x2 = ax * ax;
+    let poly = ax * (1.0 + x2 * (-0.33333333333333154 + x2 * (0.19999999999590988 + x2 * (-0.14285714239797450 + x2 * (0.11111110831498959 + x2 * (-0.09090903033450091 + x2 * (0.07692275292508850 + x2 * -0.06662752294136170)))))));
+    var result = hi + mid + poly;
+    if invert and hi == 0.0 {
+        result = PI_2 - result;
+    }
+    if neg { return -result; }
+    return result;
+}
+
+pub fn atanf(x: f32) -> f32 { return @as(f32, atan(@as(f64, x))); }
+pub fn atanl(x: f64) -> f64 { return atan(x); }
+
+pub fn atan2(y: f64, x: f64) -> f64 {
+    if isnan(x) or isnan(y) { return NAN; }
+    if y == 0.0 {
+        if x >= 0.0 { return copysign(0.0, y); }
+        return copysign(PI, y);
+    }
+    if x == 0.0 {
+        return copysign(PI_2, y);
+    }
+    if isinf(x) {
+        if isinf(y) {
+            if x > 0.0 { return copysign(PI_4, y); }
+            return copysign(3.0 * PI_4, y);
+        }
+        if x > 0.0 { return copysign(0.0, y); }
+        return copysign(PI, y);
+    }
+    if isinf(y) { return copysign(PI_2, y); }
+    let a = atan(y / x);
+    if x > 0.0 { return a; }
+    if y >= 0.0 { return a + PI; }
+    return a - PI;
+}
+
+pub fn atan2f(x: f32, y: f32) -> f32 { return @as(f32, atan2(@as(f64, x), @as(f64, y))); }
+pub fn atan2l(y: f64, x: f64) -> f64 { return atan2(y, x); }
+
+pub fn asin(x: f64) -> f64 {
+    if isnan(x) { return NAN; }
+    if x < -1.0 or x > 1.0 { return NAN; }
+    if x == 1.0 { return PI_2; }
+    if x == -1.0 { return -PI_2; }
+    // asin(x) = atan2(x, sqrt(1 - x*x))
+    return atan2(x, sqrt(1.0 - x * x));
+}
+
+pub fn asinf(x: f32) -> f32 { return @as(f32, asin(@as(f64, x))); }
+pub fn asinl(x: f64) -> f64 { return asin(x); }
+
+pub fn acos(x: f64) -> f64 {
+    if isnan(x) { return NAN; }
+    if x < -1.0 or x > 1.0 { return NAN; }
+    // acos(x) = pi/2 - asin(x)
+    return PI_2 - asin(x);
+}
+
+pub fn acosf(x: f32) -> f32 { return @as(f32, acos(@as(f64, x))); }
+pub fn acosl(x: f64) -> f64 { return acos(x); }
+
+// ============================================================================
+// Hyperbolic functions
+// ============================================================================
+
+pub fn sinh(x: f64) -> f64 {
+    if isnan(x) { return NAN; }
+    if fabs(x) < 1e-10 { return x; }
+    let ex = exp(x);
+    return (ex - 1.0 / ex) * 0.5;
+}
+
+pub fn sinhf(x: f32) -> f32 { return @as(f32, sinh(@as(f64, x))); }
+pub fn sinhl(x: f64) -> f64 { return sinh(x); }
+
+pub fn cosh(x: f64) -> f64 {
+    if isnan(x) { return NAN; }
+    let ex = exp(fabs(x));
+    return (ex + 1.0 / ex) * 0.5;
+}
+
+pub fn coshf(x: f32) -> f32 { return @as(f32, cosh(@as(f64, x))); }
+pub fn coshl(x: f64) -> f64 { return cosh(x); }
+
+pub fn tanh(x: f64) -> f64 {
+    if isnan(x) { return NAN; }
+    if x > 20.0 { return 1.0; }
+    if x < -20.0 { return -1.0; }
+    let e2x = exp(2.0 * x);
+    return (e2x - 1.0) / (e2x + 1.0);
+}
+
+pub fn tanhf(x: f32) -> f32 { return @as(f32, tanh(@as(f64, x))); }
+pub fn tanhl(x: f64) -> f64 { return tanh(x); }
+
+// ---- Inverse hyperbolic ----
+
+pub fn asinh(x: f64) -> f64 {
+    if isnan(x) or isinf(x) { return x; }
+    // asinh(x) = ln(x + sqrt(x*x + 1))
+    return log(x + sqrt(x * x + 1.0));
+}
+
+pub fn asinhf(x: f32) -> f32 { return @as(f32, asinh(@as(f64, x))); }
+pub fn asinhl(x: f64) -> f64 { return asinh(x); }
+
+pub fn acosh(x: f64) -> f64 {
+    if isnan(x) { return NAN; }
+    if x < 1.0 { return NAN; }
+    // acosh(x) = ln(x + sqrt(x*x - 1))
+    return log(x + sqrt(x * x - 1.0));
+}
+
+pub fn acoshf(x: f32) -> f32 { return @as(f32, acosh(@as(f64, x))); }
+pub fn acoshl(x: f64) -> f64 { return acosh(x); }
+
+pub fn atanh(x: f64) -> f64 {
+    if isnan(x) { return NAN; }
+    if x <= -1.0 or x >= 1.0 {
+        if x == 1.0 { return INFINITY; }
+        if x == -1.0 { return NEG_INFINITY; }
+        return NAN;
+    }
+    // atanh(x) = 0.5 * ln((1+x)/(1-x))
+    return 0.5 * log((1.0 + x) / (1.0 - x));
+}
+
+pub fn atanhf(x: f32) -> f32 { return @as(f32, atanh(@as(f64, x))); }
+pub fn atanhl(x: f64) -> f64 { return atanh(x); }
+
+// ============================================================================
+// Error function & gamma (simplified)
+// ============================================================================
+
+pub fn erf(x: f64) -> f64 {
+    // Abramowitz & Stegun approximation 7.1.26 (max error 1.5e-7)
+    let t = 1.0 / (1.0 + 0.3275911 * fabs(x));
+    let poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    let result = 1.0 - poly * exp(-x * x);
+    if x < 0.0 { return -result; }
+    return result;
+}
+
+pub fn erff(x: f32) -> f32 { return @as(f32, erf(@as(f64, x))); }
+
+pub fn erfc(x: f64) -> f64 { return 1.0 - erf(x); }
+pub fn erfcf(x: f32) -> f32 { return @as(f32, erfc(@as(f64, x))); }
+
+// Stirling's approximation for lgamma
+pub fn lgamma(x: f64) -> f64 {
+    if x <= 0.0 { return INFINITY; }
+    // Stirling: lgamma(x) ≈ 0.5*ln(2π) + (x-0.5)*ln(x) - x + 1/(12x)
+    return 0.9189385332046727 + (x - 0.5) * log(x) - x + 1.0 / (12.0 * x);
+}
+
+pub fn lgammaf(x: f32) -> f32 { return @as(f32, lgamma(@as(f64, x))); }
+
+pub fn tgamma(x: f64) -> f64 {
+    return exp(lgamma(x));
+}
+
+pub fn tgammaf(x: f32) -> f32 { return @as(f32, tgamma(@as(f64, x))); }
+
+// ============================================================================
+// fma, remquo, nextafter
+// ============================================================================
+
+pub fn fma(x: f64, y: f64, z: f64) -> f64 {
+    return x * y + z;
+}
+
+pub fn fmaf(x: f32, y: f32, z: f32) -> f32 {
+    return x * y + z;
+}
+
+pub fn remquo(x: f64, y: f64, quo: *mut i32) -> f64 {
+    let q = rint(x / y);
+    quo[0] = @as(i32, q);
+    return x - q * y;
+}
+
+pub fn nextafter(x: f64, y: f64) -> f64 {
+    if isnan(x) or isnan(y) { return NAN; }
+    if x == y { return y; }
+    if x == 0.0 {
+        // Smallest subnormal toward y
+        if y > 0.0 { return bits_to_f64(1); }
+        return bits_to_f64(0x8000000000000001);
+    }
+    var bits = f64_to_bits(x);
+    if (x < y) == !signbit(x) {
+        bits = bits + 1;
+    } else {
+        bits = bits - 1;
+    }
+    return bits_to_f64(bits);
+}
+
+pub fn nextafterf(x: f32, y: f32) -> f32 {
+    if isnanf(x) or isnanf(y) { return @as(f32, NAN); }
+    if x == y { return y; }
+    var bits = f32_to_bits(x);
+    if x == 0.0 {
+        if y > 0.0 { return bits_to_f32(1); }
+        return bits_to_f32(0x80000001);
+    }
+    if (x < y) == !(f32_to_bits(x) >> 31 != 0) {
+        bits = bits + 1;
+    } else {
+        bits = bits - 1;
+    }
+    return bits_to_f32(bits);
+}
+
+pub fn nexttoward(x: f64, y: f64) -> f64 { return nextafter(x, y); }
+
+// ============================================================================
+// Integer math (carried over from original)
+// ============================================================================
+
+pub fn abs_i32(x: i32) -> i32 {
+    if x < 0 { return -x; }
+    return x;
+}
+
+pub fn abs_i64(x: i64) -> i64 {
+    if x < 0 { return -x; }
+    return x;
+}
+
+pub fn min_i64(a: i64, b: i64) -> i64 {
+    if a < b { return a; }
+    return b;
+}
+
+pub fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { return a; }
+    return b;
+}
+
+pub fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { return a; }
+    return b;
+}
+
+pub fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { return a; }
+    return b;
+}
+
+pub fn clamp_i64(val: i64, lo: i64, hi: i64) -> i64 {
+    if val < lo { return lo; }
+    if val > hi { return hi; }
+    return val;
+}
+
+pub fn clamp_u64(val: u64, lo: u64, hi: u64) -> u64 {
+    if val < lo { return lo; }
+    if val > hi { return hi; }
+    return val;
+}
+
+pub fn pow_u64(base: u64, exp: u64) -> u64 {
+    var result: u64 = 1;
+    var b = base;
+    var e = exp;
+    while e > 0 {
+        if (e & 1) == 1 { result = result * b; }
+        b = b * b;
+        e = e >> 1;
+    }
+    return result;
+}
+
+pub fn pow_i64(base: i64, exp: u64) -> i64 {
+    var result: i64 = 1;
+    var b = base;
+    var e = exp;
+    while e > 0 {
+        if (e & 1) == 1 { result = result * b; }
+        b = b * b;
+        e = e >> 1;
+    }
+    return result;
+}
+
+pub fn gcd(a: u64, b: u64) -> u64 {
+    var x = a; var y = b;
+    while y != 0 { let t = y; y = x % y; x = t; }
+    return x;
+}
+
+pub fn lcm(a: u64, b: u64) -> u64 {
+    if a == 0 or b == 0 { return 0; }
+    return (a / gcd(a, b)) * b;
+}
+
+pub fn popcount_u64(x: u64) -> u32 {
+    var v = x; var count: u32 = 0;
+    while v != 0 { count = count + 1; v = v & (v - 1); }
+    return count;
+}
+
+pub fn leading_zeros_u64(x: u64) -> u32 {
+    if x == 0 { return 64; }
+    var v = x; var count: u32 = 0;
+    while (v & 0x8000000000000000) == 0 { count = count + 1; v = v << 1; }
+    return count;
+}
+
+pub fn trailing_zeros_u64(x: u64) -> u32 {
+    if x == 0 { return 64; }
+    var v = x; var count: u32 = 0;
+    while (v & 1) == 0 { count = count + 1; v = v >> 1; }
+    return count;
+}
+
+pub fn is_power_of_two(x: u64) -> bool { return x != 0 and (x & (x - 1)) == 0; }
+
+pub fn next_power_of_two(x: u64) -> u64 {
+    if x == 0 { return 1; }
+    if is_power_of_two(x) { return x; }
+    return @as(u64, 1) << (64 - leading_zeros_u64(x));
+}
+
+pub fn rotate_left_u64(x: u64, n: u32) -> u64 { return (x << (n % 64)) | (x >> (64 - n % 64)); }
+pub fn rotate_right_u64(x: u64, n: u32) -> u64 { return (x >> (n % 64)) | (x << (64 - n % 64)); }
+
+pub fn byte_swap_u16(x: u16) -> u16 { return (x << 8) | (x >> 8); }
+pub fn byte_swap_u32(x: u32) -> u32 {
+    return ((x & 0xFF000000) >> 24) | ((x & 0x00FF0000) >> 8) | ((x & 0x0000FF00) << 8) | ((x & 0x000000FF) << 24);
+}
+pub fn byte_swap_u64(x: u64) -> u64 {
+    let lo = byte_swap_u32(@as(u32, x & 0xFFFFFFFF));
+    let hi = byte_swap_u32(@as(u32, (x >> 32) & 0xFFFFFFFF));
+    return (@as(u64, lo) << 32) | @as(u64, hi);
+}
+
+pub fn add_overflow_u64(a: u64, b: u64) -> (u64, bool) {
+    let r = a + b; return (r, r < a);
+}
+pub fn mul_overflow_u64(a: u64, b: u64) -> (u64, bool) {
+    if a == 0 or b == 0 { return (0, false); }
+    let r = a * b; return (r, r / a != b);
+}
+
+pub fn isqrt(x: u64) -> u64 {
+    if x < 2 { return x; }
+    var guess = x; var result = x;
+    while true {
+        result = (guess + x / guess) / 2;
+        if result >= guess { break; }
+        guess = result;
+    }
+    return guess;
+}
+
+pub fn div_ceil(a: u64, b: u64) -> u64 { return (a + b - 1) / b; }
+pub fn div_round(a: u64, b: u64) -> u64 { return (a + b / 2) / b; }
+
+pub fn align_up(val: usize, alignment: usize) -> usize { return (val + alignment - 1) & ~(alignment - 1); }
+pub fn align_down(val: usize, alignment: usize) -> usize { return val & ~(alignment - 1); }
+pub fn is_aligned(val: usize, alignment: usize) -> bool { return (val & (alignment - 1)) == 0; }

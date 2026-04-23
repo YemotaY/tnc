@@ -1,0 +1,337 @@
+// ============================================================================
+// tnC Standard Library — C-string functions (<string.h> equivalent)
+// ============================================================================
+// C-compatible null-terminated string and raw memory operations. No libc.
+// For tnC-native slice-based strings, use std.str.
+
+mod std.cstring;
+
+import std.mem;
+
+// ============================================================================
+// String length
+// ============================================================================
+
+pub fn strlen(s: *u8) -> usize {
+    var i: usize = 0;
+    while s[i] != 0 { i = i + 1; }
+    return i;
+}
+
+pub fn strnlen(s: *u8, maxlen: usize) -> usize {
+    var i: usize = 0;
+    while i < maxlen and s[i] != 0 { i = i + 1; }
+    return i;
+}
+
+// ============================================================================
+// Copying: strcpy, strncpy, strcat, strncat
+// ============================================================================
+
+pub fn strcpy(dest: *mut u8, src: *u8) -> *mut u8 {
+    var i: usize = 0;
+    while src[i] != 0 {
+        dest[i] = src[i];
+        i = i + 1;
+    }
+    dest[i] = 0;
+    return dest;
+}
+
+pub fn strncpy(dest: *mut u8, src: *u8, n: usize) -> *mut u8 {
+    var i: usize = 0;
+    while i < n and src[i] != 0 {
+        dest[i] = src[i];
+        i = i + 1;
+    }
+    while i < n {
+        dest[i] = 0;
+        i = i + 1;
+    }
+    return dest;
+}
+
+pub fn strcat(dest: *mut u8, src: *u8) -> *mut u8 {
+    let dlen = strlen(@as(*u8, dest));
+    strcpy(@as(*mut u8, @as(usize, dest) + dlen), src);
+    return dest;
+}
+
+pub fn strncat(dest: *mut u8, src: *u8, n: usize) -> *mut u8 {
+    let dlen = strlen(@as(*u8, dest));
+    var i: usize = 0;
+    while i < n and src[i] != 0 {
+        dest[dlen + i] = src[i];
+        i = i + 1;
+    }
+    dest[dlen + i] = 0;
+    return dest;
+}
+
+// ============================================================================
+// Comparison: strcmp, strncmp, strcoll
+// ============================================================================
+
+pub fn strcmp(s1: *u8, s2: *u8) -> i32 {
+    var i: usize = 0;
+    while s1[i] != 0 and s2[i] != 0 {
+        if s1[i] != s2[i] {
+            return @as(i32, s1[i]) - @as(i32, s2[i]);
+        }
+        i = i + 1;
+    }
+    return @as(i32, s1[i]) - @as(i32, s2[i]);
+}
+
+pub fn strncmp(s1: *u8, s2: *u8, n: usize) -> i32 {
+    for var i: usize = 0; i < n; i = i + 1 {
+        if s1[i] != s2[i] or s1[i] == 0 {
+            return @as(i32, s1[i]) - @as(i32, s2[i]);
+        }
+    }
+    return 0;
+}
+
+pub fn strcoll(s1: *u8, s2: *u8) -> i32 {
+    // C locale: same as strcmp
+    return strcmp(s1, s2);
+}
+
+// ============================================================================
+// Searching: strchr, strrchr, strstr, strpbrk, strspn, strcspn, strtok
+// ============================================================================
+
+pub fn strchr(s: *u8, c: i32) -> *u8 {
+    let ch = @as(u8, c & 0xFF);
+    var i: usize = 0;
+    while s[i] != 0 {
+        if s[i] == ch { return @as(*u8, @as(usize, s) + i); }
+        i = i + 1;
+    }
+    if ch == 0 { return @as(*u8, @as(usize, s) + i); }
+    return @as(*u8, 0);
+}
+
+pub fn strrchr(s: *u8, c: i32) -> *u8 {
+    let ch = @as(u8, c & 0xFF);
+    let len = strlen(s);
+    var i = len;
+    loop {
+        if s[i] == ch { return @as(*u8, @as(usize, s) + i); }
+        if i == 0 { break; }
+        i = i - 1;
+    }
+    return @as(*u8, 0);
+}
+
+pub fn strstr(haystack: *u8, needle: *u8) -> *u8 {
+    if needle[0] == 0 { return @as(*u8, haystack); }
+    let nlen = strlen(needle);
+    var i: usize = 0;
+    while haystack[i] != 0 {
+        if haystack[i] == needle[0] {
+            if strncmp(@as(*u8, @as(usize, haystack) + i), needle, nlen) == 0 {
+                return @as(*u8, @as(usize, haystack) + i);
+            }
+        }
+        i = i + 1;
+    }
+    return @as(*u8, 0);
+}
+
+pub fn strpbrk(s: *u8, accept: *u8) -> *u8 {
+    var i: usize = 0;
+    while s[i] != 0 {
+        var j: usize = 0;
+        while accept[j] != 0 {
+            if s[i] == accept[j] { return @as(*u8, @as(usize, s) + i); }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return @as(*u8, 0);
+}
+
+pub fn strspn(s: *u8, accept: *u8) -> usize {
+    var i: usize = 0;
+    while s[i] != 0 {
+        var found = false;
+        var j: usize = 0;
+        while accept[j] != 0 {
+            if s[i] == accept[j] { found = true; break; }
+            j = j + 1;
+        }
+        if !found { break; }
+        i = i + 1;
+    }
+    return i;
+}
+
+pub fn strcspn(s: *u8, reject: *u8) -> usize {
+    var i: usize = 0;
+    while s[i] != 0 {
+        var j: usize = 0;
+        while reject[j] != 0 {
+            if s[i] == reject[j] { return i; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return i;
+}
+
+// strtok state
+var strtok_state: *mut u8 = @as(*mut u8, 0);
+
+pub fn strtok(s: *mut u8, delim: *u8) -> *mut u8 {
+    return strtok_r(s, delim, &mut strtok_state);
+}
+
+pub fn strtok_r(s: *mut u8, delim: *u8, saveptr: *mut *mut u8) -> *mut u8 {
+    var str = if @as(usize, s) != 0 { s } else { saveptr[0] };
+    if @as(usize, str) == 0 { return @as(*mut u8, 0); }
+
+    // Skip leading delimiters
+    while str[0] != 0 {
+        var is_delim = false;
+        var j: usize = 0;
+        while delim[j] != 0 {
+            if str[0] == delim[j] { is_delim = true; break; }
+            j = j + 1;
+        }
+        if !is_delim { break; }
+        str = @as(*mut u8, @as(usize, str) + 1);
+    }
+
+    if str[0] == 0 { saveptr[0] = @as(*mut u8, 0); return @as(*mut u8, 0); }
+
+    let token = str;
+
+    // Find end of token
+    while str[0] != 0 {
+        var j: usize = 0;
+        while delim[j] != 0 {
+            if str[0] == delim[j] {
+                str[0] = 0;
+                saveptr[0] = @as(*mut u8, @as(usize, str) + 1);
+                return token;
+            }
+            j = j + 1;
+        }
+        str = @as(*mut u8, @as(usize, str) + 1);
+    }
+
+    saveptr[0] = @as(*mut u8, 0);
+    return token;
+}
+
+// ============================================================================
+// Memory operations: memcpy, memmove, memcmp, memchr, memset
+// ============================================================================
+
+pub fn memcpy(dest: *mut u8, src: *u8, n: usize) -> *mut u8 {
+    mem.copy(dest, src, n);
+    return dest;
+}
+
+pub fn memmove(dest: *mut u8, src: *u8, n: usize) -> *mut u8 {
+    mem.move(dest, src, n);
+    return dest;
+}
+
+pub fn memcmp(s1: *u8, s2: *u8, n: usize) -> i32 {
+    for var i: usize = 0; i < n; i = i + 1 {
+        if s1[i] != s2[i] {
+            return @as(i32, s1[i]) - @as(i32, s2[i]);
+        }
+    }
+    return 0;
+}
+
+pub fn memchr(s: *u8, c: i32, n: usize) -> *u8 {
+    let ch = @as(u8, c & 0xFF);
+    for var i: usize = 0; i < n; i = i + 1 {
+        if s[i] == ch { return @as(*u8, @as(usize, s) + i); }
+    }
+    return @as(*u8, 0);
+}
+
+pub fn memrchr(s: *u8, c: i32, n: usize) -> *u8 {
+    let ch = @as(u8, c & 0xFF);
+    var i = n;
+    while i > 0 {
+        i = i - 1;
+        if s[i] == ch { return @as(*u8, @as(usize, s) + i); }
+    }
+    return @as(*u8, 0);
+}
+
+pub fn memset(s: *mut u8, c: i32, n: usize) -> *mut u8 {
+    mem.set(s, @as(u8, c & 0xFF), n);
+    return s;
+}
+
+// ============================================================================
+// String duplication: strdup, strndup
+// ============================================================================
+
+pub fn strdup(s: *u8) -> *mut u8 {
+    let len = strlen(s);
+    let copy = mem.alloc_raw(len + 1);
+    mem.copy(copy, s, len + 1);
+    return copy;
+}
+
+pub fn strndup(s: *u8, n: usize) -> *mut u8 {
+    let len = strnlen(s, n);
+    let copy = mem.alloc_raw(len + 1);
+    mem.copy(copy, s, len);
+    copy[len] = 0;
+    return copy;
+}
+
+// ============================================================================
+// Transform & error: strxfrm, strerror
+// ============================================================================
+
+pub fn strxfrm(dest: *mut u8, src: *u8, n: usize) -> usize {
+    // C locale: strxfrm = strncpy + return strlen
+    let len = strlen(src);
+    if n > 0 {
+        let copy_len = if len < n { len } else { n - 1 };
+        mem.copy(dest, src, copy_len);
+        dest[copy_len] = 0;
+    }
+    return len;
+}
+
+pub fn strerror(errnum: i32) -> *u8 {
+    // Basic error messages
+    match errnum {
+        0 => return "Success",
+        1 => return "Operation not permitted",
+        2 => return "No such file or directory",
+        3 => return "No such process",
+        4 => return "Interrupted system call",
+        5 => return "Input/output error",
+        9 => return "Bad file descriptor",
+        12 => return "Cannot allocate memory",
+        13 => return "Permission denied",
+        14 => return "Bad address",
+        17 => return "File exists",
+        20 => return "Not a directory",
+        21 => return "Is a directory",
+        22 => return "Invalid argument",
+        28 => return "No space left on device",
+        36 => return "File name too long",
+        _ => return "Unknown error",
+    }
+}
+
+pub fn strerror_r(errnum: i32, buf: *mut u8, buflen: usize) -> i32 {
+    let msg = strerror(errnum);
+    let len = strlen(msg);
+    if len >= buflen { return -1; }
+    strcpy(buf, msg);
+    return 0;
+}

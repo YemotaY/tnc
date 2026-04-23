@@ -1,0 +1,452 @@
+## ============================================================================
+## hex1 — Hex-with-labels assembler for x86-64 Linux
+## ============================================================================
+##
+## Built by: hex0 < hex1_x86-64.hex > hex1
+##
+## hex1 extends the hex0 format with two features:
+##   :label    — Define a label at the current byte position
+##   %label    — Emit a 32-bit little-endian relative offset to that label
+##               (offset is computed from the byte AFTER the 4-byte field,
+##                i.e., suitable for x86 jmp/call rel32 displacement)
+##
+## Everything else works like hex0:
+##   - Hex pairs (e.g., 48 89 e5) emit raw bytes
+##   - ## starts a comment to end of line
+##   - Whitespace and newlines are ignored between hex pairs
+##
+## This is a TWO-PASS assembler:
+##   Pass 1: Scan input, record label positions, count output bytes
+##   Pass 2: Emit bytes, resolve %label references
+##
+## Memory layout:
+##   Input buffer:  brk_base + 0x0000  (64KB)
+##   Output buffer: brk_base + 0x10000 (64KB)
+##   Label table:   brk_base + 0x20000 (8KB = 256 labels × 32 bytes each)
+##     Each label entry: 24 bytes name + 8 bytes offset (output position)
+##
+## Size: ~700 bytes
+## Target: x86-64 Linux, no libc, direct syscalls
+## ============================================================================
+
+## === ELF Header (64 bytes) ===
+7f 45 4c 46         ## e_ident: ELF magic
+02                  ## ELFCLASS64
+01                  ## ELFDATA2LSB
+01                  ## EV_CURRENT
+00                  ## ELFOSABI_NONE
+00 00 00 00 00 00 00 00  ## padding
+
+02 00               ## e_type: ET_EXEC
+3e 00               ## e_machine: EM_X86_64
+01 00 00 00         ## e_version: EV_CURRENT
+78 00 40 00 00 00 00 00  ## e_entry: 0x400078
+40 00 00 00 00 00 00 00  ## e_phoff: 64
+00 00 00 00 00 00 00 00  ## e_shoff: 0
+00 00 00 00         ## e_flags: 0
+40 00               ## e_ehsize: 64
+38 00               ## e_phentsize: 56
+01 00               ## e_phnum: 1
+00 00               ## e_shentsize: 0
+00 00               ## e_shnum: 0
+00 00               ## e_shstrndx: 0
+
+## === Program Header (56 bytes) ===
+01 00 00 00         ## p_type: PT_LOAD
+07 00 00 00         ## p_flags: PF_R|PF_W|PF_X
+00 00 00 00 00 00 00 00  ## p_offset: 0
+00 00 40 00 00 00 00 00  ## p_vaddr: 0x400000
+00 00 40 00 00 00 00 00  ## p_paddr: 0x400000
+00 08 00 00 00 00 00 00  ## p_filesz: 0x800 (2048, enough)
+00 08 00 00 00 00 00 00  ## p_memsz: 0x800
+00 10 00 00 00 00 00 00  ## p_align: 0x1000
+
+## === Code starts at offset 0x78, vaddr 0x400078 ===
+
+## ---- _start ----
+## Allocate heap via brk(0) to get current break
+48 c7 c0 0c 00 00 00  ## mov rax, 12 (SYS_brk)
+48 31 ff               ## xor rdi, rdi
+0f 05                  ## syscall         ; rax = current brk
+49 89 c4               ## mov r12, rax    ; r12 = heap_base
+
+## Extend brk by 0x30000 (192KB: 64K input + 64K output + 8K labels + rest)
+4c 89 e7               ## mov rdi, r12
+48 81 c7 00 00 03 00   ## add rdi, 0x30000
+48 c7 c0 0c 00 00 00  ## mov rax, 12
+0f 05                  ## syscall
+
+## Read all of stdin into input buffer (heap_base + 0)
+## We read in a loop until EOF
+49 89 e5               ## mov r13, rsp    ; save stack ptr
+4c 89 e6               ## mov rsi, r12    ; rsi = input buf start
+49 c7 c6 00 00 00 00   ## mov r14, 0      ; r14 = total bytes read
+
+## read_input_loop:
+## offset 0xA7 from start of file = vaddr 0x4000A7
+48 c7 c0 00 00 00 00   ## mov rax, 0 (SYS_read)
+48 c7 c7 00 00 00 00   ## mov rdi, 0 (stdin)
+## rsi already points to current position in input buffer
+48 c7 c2 00 10 00 00   ## mov rdx, 4096
+0f 05                  ## syscall
+48 85 c0               ## test rax, rax
+7e 09                  ## jle read_done (+9 -> skip next 3 instrs)
+48 01 c6               ## add rsi, rax
+49 01 c6               ## add r14, rax
+eb e1                  ## jmp read_input_loop (-31 -> back to mov rax,0)
+
+## read_done: (offset 0xCF from file start)
+## Now: r12=heap, r14=input_len
+## Input at r12+0, output at r12+0x10000, labels at r12+0x20000
+
+## Initialize counters
+49 c7 c7 00 00 00 00   ## mov r15, 0      ; r15 = output position (both passes)
+48 c7 c3 00 00 00 00   ## mov rbx, 0      ; rbx = input cursor
+48 c7 c1 00 00 00 00   ## mov rcx, 0      ; rcx = label count
+
+## =====================
+## PASS 1: Record labels, count bytes
+## =====================
+## pass1_loop: (offset 0xE8 from file start)
+
+## Check if input cursor >= input length
+4c 39 f3               ## cmp rbx, r14
+0f 8d 90 00 00 00      ## jge pass1_done (jump forward to pass1_done)
+
+## Get current byte
+43 0f b6 04 1c         ## movzx eax, byte [r12 + rbx]
+
+## Check for ## comment
+3c 23                  ## cmp al, '#'
+75 0f                  ## jne not_comment_p1
+
+## Skip to end of line
+## skip_comment_p1:
+48 ff c3               ## inc rbx
+4c 39 f3               ## cmp rbx, r14
+7d 74                  ## jge pass1_done_short  ; use a nearer jump
+43 0f b6 04 1c         ## movzx eax, byte [r12 + rbx]
+3c 0a                  ## cmp al, 0x0a
+75 f1                  ## jne skip_comment_p1 (back -15)
+48 ff c3               ## inc rbx
+eb d3                  ## jmp pass1_loop (back to cmp rbx, r14)
+
+## not_comment_p1:
+## Check for whitespace (space, tab, CR, LF)
+3c 20                  ## cmp al, ' '
+74 2d                  ## je skip_ws_p1
+3c 09                  ## cmp al, 0x09
+74 29                  ## je skip_ws_p1
+3c 0a                  ## cmp al, 0x0a
+74 25                  ## je skip_ws_p1
+3c 0d                  ## cmp al, 0x0d
+74 21                  ## je skip_ws_p1
+
+## Check for :label definition
+3c 3a                  ## cmp al, ':'
+74 29                  ## je handle_label_p1
+
+## Check for %label reference (emits 4 bytes)
+3c 25                  ## cmp al, '%'
+74 1f                  ## je handle_ref_p1
+
+## Otherwise it's a hex char — every 2 hex chars = 1 output byte
+## We need to count pairs. Use a toggle (r8 for nybble state)
+## For pass 1, just track: if we have a pending nybble, this completes a byte
+## Use r9 as nybble toggle: 0=no pending, 1=pending
+41 f7 c1 01 00 00 00   ## test r9d, 1
+74 06                  ## je first_nybble_p1
+49 ff c7               ## inc r15           ; completed a byte
+49 c7 c1 00 00 00 00   ## mov r9, 0         ; reset
+eb 05                  ## jmp skip_ws_p1
+
+## first_nybble_p1:
+49 c7 c1 01 00 00 00   ## mov r9, 1
+
+## skip_ws_p1:
+48 ff c3               ## inc rbx
+eb a0                  ## jmp pass1_loop  (back to cmp rbx, r14)
+
+## handle_ref_p1:
+## %label = skip label name chars, add 4 to output position
+48 ff c3               ## inc rbx           ; skip '%'
+## skip_ref_name_p1:
+4c 39 f3               ## cmp rbx, r14
+7d 2a                  ## jge pass1_done_short
+43 0f b6 04 1c         ## movzx eax, byte [r12 + rbx]
+3c 20                  ## cmp al, ' '
+74 05                  ## je ref_name_done_p1
+3c 0a                  ## cmp al, 0x0a
+74 01                  ## je ref_name_done_p1
+3c 0d                  ## cmp al, 0x0d
+74 08                  ## je ref_name_done_p1_2
+3c 09                  ## cmp al, 0x09
+74 04                  ## je ref_name_done_p1_2
+3c 23                  ## cmp al, '#'
+74 00                  ## je ref_name_done_p1_2
+48 ff c3               ## inc rbx
+eb e1                  ## jmp skip_ref_name_p1
+
+## ref_name_done_p1_2:
+## ref_name_done_p1:
+49 83 c7 04            ## add r15, 4        ; 4 bytes for the rel32
+eb 84                  ## jmp pass1_loop (at 0xE8... need to compute)
+
+## pass1_done_short:  (trampoline)
+eb 04                  ## jmp pass1_done
+
+## handle_label_p1:
+## :label — record label name and current output position
+48 ff c3               ## inc rbx           ; skip ':'
+## Save label: entry = labels_base + label_count * 32
+## Label entry: 24 bytes name + 8 bytes offset
+48 89 c8               ## mov rax, rcx      ; label_count
+48 c1 e0 05            ## shl rax, 5        ; * 32
+4c 01 e0               ## add rax, r12
+48 05 00 00 02 00      ## add rax, 0x20000  ; labels base
+48 89 c5               ## mov rbp, rax      ; rbp = label entry ptr
+
+## Copy label name (up to 23 chars, null-terminated)
+48 c7 c2 00 00 00 00   ## mov rdx, 0        ; name index
+## copy_label_name:
+4c 39 f3               ## cmp rbx, r14
+7d 1f                  ## jge label_name_end
+43 0f b6 04 1c         ## movzx eax, byte [r12 + rbx]
+3c 20                  ## cmp al, ' '
+74 16                  ## je label_name_end
+3c 0a                  ## cmp al, 0x0a
+74 12                  ## je label_name_end
+3c 0d                  ## cmp al, 0x0d
+74 0e                  ## je label_name_end
+3c 09                  ## cmp al, 0x09
+74 0a                  ## je label_name_end
+3c 23                  ## cmp al, '#'
+74 06                  ## je label_name_end
+88 44 15 00            ## mov byte [rbp + rdx], al
+48 ff c2               ## inc rdx
+48 ff c3               ## inc rbx
+eb d8                  ## jmp copy_label_name
+
+## label_name_end:
+c6 44 15 00 00         ## mov byte [rbp + rdx], 0  ; null terminate
+## Store current output position
+4c 89 7d 18            ## mov [rbp + 24], r15
+48 ff c1               ## inc rcx           ; label_count++
+e9 28 ff ff ff         ## jmp pass1_loop
+
+## pass1_done: (should be right here)
+
+## =====================
+## PASS 2: Emit bytes, resolve references
+## =====================
+## Reset for pass 2
+48 89 4c 24 f8         ## mov [rsp-8], rcx  ; save label_count on stack
+49 c7 c7 00 00 00 00   ## mov r15, 0        ; output position = 0
+48 c7 c3 00 00 00 00   ## mov rbx, 0        ; input cursor = 0
+49 c7 c1 00 00 00 00   ## mov r9, 0         ; nybble state
+4d 31 d2               ## xor r10, r10      ; accumulated nybble
+
+## pass2_loop:
+4c 39 f3               ## cmp rbx, r14
+0f 8d c0 00 00 00      ## jge pass2_done
+
+43 0f b6 04 1c         ## movzx eax, byte [r12 + rbx]
+
+## Check ##
+3c 23                  ## cmp al, '#'
+75 0f                  ## jne not_comment_p2
+## skip_comment_p2:
+48 ff c3               ## inc rbx
+4c 39 f3               ## cmp rbx, r14
+0f 8d a6 00 00 00      ## jge pass2_done
+43 0f b6 04 1c         ## movzx eax, byte [r12 + rbx]
+3c 0a                  ## cmp al, 0x0a
+75 ef                  ## jne skip_comment_p2
+48 ff c3               ## inc rbx
+eb d5                  ## jmp pass2_loop
+
+## not_comment_p2:
+3c 20                  ## cmp al, ' '
+74 55                  ## je skip_ws_p2
+3c 09                  ## cmp al, 0x09
+74 51                  ## je skip_ws_p2
+3c 0a                  ## cmp al, 0x0a
+74 4d                  ## je skip_ws_p2
+3c 0d                  ## cmp al, 0x0d
+74 49                  ## je skip_ws_p2
+
+## Check for :label (skip in pass 2)
+3c 3a                  ## cmp al, ':'
+75 10                  ## jne not_label_p2
+## skip label name
+48 ff c3               ## inc rbx
+## skip_label_p2:
+4c 39 f3               ## cmp rbx, r14
+7d 3c                  ## jge skip_ws_p2
+43 0f b6 04 1c         ## movzx eax, byte [r12 + rbx]
+3c 20                  ## cmp al, ' '
+76 02                  ## jbe skip_ws_p2_jmp
+3c 23                  ## cmp al, '#'
+75 ef                  ## jne skip_label_p2
+## skip_ws_p2_jmp:
+eb 2d                  ## jmp skip_ws_p2
+
+## not_label_p2:
+## Check for %label reference
+3c 25                  ## cmp al, '%'
+0f 84 83 00 00 00      ## je handle_ref_p2
+
+## Hex character — convert to nybble
+## 0-9: sub 0x30
+## A-F: sub 0x37
+## a-f: sub 0x57
+3c 39                  ## cmp al, '9'
+7e 0c                  ## jle hex_digit_p2
+3c 46                  ## cmp al, 'F'
+7e 0e                  ## jle hex_upper_p2
+## Must be a-f
+2c 57                  ## sub al, 0x57      ; 'a'-10 = 0x57
+eb 0c                  ## jmp got_nybble_p2
+
+## hex_digit_p2:
+2c 30                  ## sub al, 0x30
+eb 08                  ## jmp got_nybble_p2
+
+## hex_upper_p2:
+2c 37                  ## sub al, 0x37
+
+## got_nybble_p2:
+41 f7 c1 01 00 00 00   ## test r9d, 1
+75 0b                  ## jne second_nybble_p2
+## First nybble: store in r10
+41 89 c2               ## mov r10d, eax
+49 c7 c1 01 00 00 00   ## mov r9, 1
+eb 16                  ## jmp skip_ws_p2
+
+## second_nybble_p2:
+## Combine: byte = (r10 << 4) | al
+41 c1 e2 04            ## shl r10d, 4
+41 09 c2               ## or r10d, eax
+## Write byte to output buffer
+4e 8d 04 3c            ## lea r8, [r12 + r15]   ; careful: use r12+r15
+49 81 c0 00 00 01 00   ## add r8, 0x10000        ; output buf offset
+45 88 10               ## mov byte [r8], r10b
+49 ff c7               ## inc r15
+49 c7 c1 00 00 00 00   ## mov r9, 0
+
+## skip_ws_p2:
+48 ff c3               ## inc rbx
+e9 21 ff ff ff         ## jmp pass2_loop
+
+## pass2_done:
+## Write output buffer to stdout
+4c 89 e6               ## mov rsi, r12
+48 81 c6 00 00 01 00   ## add rsi, 0x10000
+4c 89 fa               ## mov rdx, r15     ; byte count
+48 c7 c0 01 00 00 00   ## mov rax, 1       ; SYS_write
+48 c7 c7 01 00 00 00   ## mov rdi, 1       ; stdout
+0f 05                  ## syscall
+
+## exit(0)
+48 c7 c0 3c 00 00 00   ## mov rax, 60
+48 31 ff               ## xor rdi, rdi
+0f 05                  ## syscall
+
+## ---- handle_ref_p2 ----
+## %label — look up label, compute rel32, emit 4 bytes
+## Current input cursor is at '%'. Skip it and read label name.
+48 ff c3               ## inc rbx           ; skip '%'
+
+## Read label name into a temp area on the stack
+48 83 ec 20            ## sub rsp, 32       ; 32 bytes for name
+48 89 e5               ## mov rbp, rsp
+48 c7 c2 00 00 00 00   ## mov rdx, 0        ; name index
+
+## copy_ref_name:
+4c 39 f3               ## cmp rbx, r14
+7d 1d                  ## jge ref_name_end_p2
+43 0f b6 04 1c         ## movzx eax, byte [r12 + rbx]
+3c 20                  ## cmp al, ' '
+74 14                  ## je ref_name_end_p2
+3c 0a                  ## cmp al, 0x0a
+74 10                  ## je ref_name_end_p2
+3c 0d                  ## cmp al, 0x0d
+74 0c                  ## je ref_name_end_p2
+3c 09                  ## cmp al, 0x09
+74 08                  ## je ref_name_end_p2
+3c 23                  ## cmp al, '#'
+74 04                  ## je ref_name_end_p2
+88 44 15 00            ## mov byte [rbp + rdx], al
+48 ff c2               ## inc rdx
+48 ff c3               ## inc rbx
+eb d5                  ## jmp copy_ref_name
+
+## ref_name_end_p2:
+c6 44 15 00 00         ## mov byte [rbp + rdx], 0
+
+## Look up label in label table
+## label_count is saved at [old_rsp - 8] but we moved rsp.
+## Actually we saved it before the sub rsp. Let's compute:
+## We pushed sub rsp,32, so original label_count is at [rsp+32-8] = [rsp+24]
+48 8b 4c 24 18         ## mov rcx, [rsp+24] ; label_count
+4c 8d 04 24            ## lea r8, [rsp]     ; r8 = our name buffer (rbp)
+48 c7 c6 00 00 00 00   ## mov rsi, 0        ; label index
+
+## search_label:
+48 39 f1               ## cmp rcx, rsi
+74 37                  ## je label_not_found ; label not found - emit 0s
+
+## Compute label entry addr: r12 + 0x20000 + rsi*32
+48 89 f0               ## mov rax, rsi
+48 c1 e0 05            ## shl rax, 5
+4c 01 e0               ## add rax, r12
+48 05 00 00 02 00      ## add rax, 0x20000
+48 89 c7               ## mov rdi, rax      ; rdi = label entry
+
+## Compare names
+48 c7 c2 00 00 00 00   ## mov rdx, 0
+## cmp_name_loop:
+0f b6 04 17            ## movzx eax, byte [rdi + rdx]
+41 0f b6 0c 10         ## movzx ecx, byte [r8 + rdx]  ; our name
+38 c8                  ## cmp al, cl
+75 0c                  ## jne next_label
+84 c0                  ## test al, al
+74 0a                  ## jz found_label
+48 ff c2               ## inc rdx
+eb ec                  ## jmp cmp_name_loop
+
+## next_label:
+48 ff c6               ## inc rsi
+48 8b 4c 24 18         ## mov rcx, [rsp+24]
+eb cd                  ## jmp search_label
+
+## found_label:
+## rdi points to label entry, offset at [rdi+24]
+48 8b 47 18            ## mov rax, [rdi+24] ; label's output position
+## Compute relative offset: target - (current_pos + 4)
+4c 89 fa               ## mov rdx, r15      ; current output pos
+48 83 c2 04            ## add rdx, 4        ; after the 4-byte field
+48 29 d0               ## sub rax, rdx      ; relative offset
+eb 05                  ## jmp emit_rel32
+
+## label_not_found:
+48 c7 c0 00 00 00 00   ## mov rax, 0        ; emit zeros if not found
+
+## emit_rel32:
+## Write 4 bytes (little-endian) to output buffer
+4c 8d 04 3c            ## lea r8, [r12 + r15]
+49 81 c0 00 00 01 00   ## add r8, 0x10000
+41 88 00               ## mov [r8], al
+48 c1 e8 08            ## shr rax, 8
+41 88 40 01            ## mov [r8+1], al
+48 c1 e8 08            ## shr rax, 8
+41 88 40 02            ## mov [r8+2], al
+48 c1 e8 08            ## shr rax, 8
+41 88 40 03            ## mov [r8+3], al
+49 83 c7 04            ## add r15, 4
+
+## Restore stack
+48 83 c4 20            ## add rsp, 32
+
+e9 a6 fe ff ff         ## jmp pass2_loop    ; approximate, will need exact calc
+

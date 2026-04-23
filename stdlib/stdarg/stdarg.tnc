@@ -1,0 +1,83 @@
+// ============================================================================
+// tnC Standard Library — stdarg (<stdarg.h> equivalent)
+// ============================================================================
+// Variadic argument access. No libc.
+// In tnC, variadic arguments are passed on the stack following the
+// System V AMD64 ABI. Each arg occupies 8 bytes (promoted to i64/u64/f64).
+
+mod std.stdarg;
+
+// ============================================================================
+// va_list — pointer to the argument area
+// ============================================================================
+
+pub type va_list = *u8;
+
+// ============================================================================
+// va_start — initialize va_list from last named parameter
+// Usage: let ap = va_start(&last_named_param);
+// The va_list points to the first variadic argument (8 bytes after last_named)
+// ============================================================================
+
+pub fn va_start(last_named: *u8) -> va_list {
+    // Skip past the last named parameter (8 bytes on x86-64)
+    return @as(va_list, @as(usize, last_named) + 8);
+}
+
+// ============================================================================
+// va_arg_* — retrieve typed argument and advance pointer
+// Since tnC doesn't have C-style type-generic macros, we provide
+// type-specific accessor functions.
+// ============================================================================
+
+pub fn va_arg_i32(ap: *mut va_list) -> i32 {
+    let val = @as(*i32, ap[0])[0];
+    ap[0] = @as(va_list, @as(usize, ap[0]) + 8);
+    return val;
+}
+
+pub fn va_arg_i64(ap: *mut va_list) -> i64 {
+    let val = @as(*i64, ap[0])[0];
+    ap[0] = @as(va_list, @as(usize, ap[0]) + 8);
+    return val;
+}
+
+pub fn va_arg_u32(ap: *mut va_list) -> u32 {
+    let val = @as(*u32, ap[0])[0];
+    ap[0] = @as(va_list, @as(usize, ap[0]) + 8);
+    return val;
+}
+
+pub fn va_arg_u64(ap: *mut va_list) -> u64 {
+    let val = @as(*u64, ap[0])[0];
+    ap[0] = @as(va_list, @as(usize, ap[0]) + 8);
+    return val;
+}
+
+pub fn va_arg_f64(ap: *mut va_list) -> f64 {
+    let val = @as(*f64, ap[0])[0];
+    ap[0] = @as(va_list, @as(usize, ap[0]) + 8);
+    return val;
+}
+
+pub fn va_arg_ptr(ap: *mut va_list) -> *u8 {
+    let val = @as(**u8, ap[0])[0];
+    ap[0] = @as(va_list, @as(usize, ap[0]) + 8);
+    return val;
+}
+
+// ============================================================================
+// va_copy — copy a va_list
+// ============================================================================
+
+pub fn va_copy(dest: *mut va_list, src: va_list) {
+    dest[0] = src;
+}
+
+// ============================================================================
+// va_end — cleanup (no-op on x86-64)
+// ============================================================================
+
+pub fn va_end(ap: *mut va_list) {
+    ap[0] = @as(va_list, 0);
+}

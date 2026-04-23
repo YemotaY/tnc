@@ -1,0 +1,98 @@
+// ============================================================================
+// tnC Standard Library — stdint (<stdint.h> equivalent)
+// ============================================================================
+// Fixed-width integer types and limits. No libc.
+// In tnC, fixed-width types are built-in (i8, u8, i16, u16, etc.).
+// This module provides the C-compatible type aliases and limit constants.
+
+mod std.stdint;
+
+// ============================================================================
+// Exact-width type aliases
+// ============================================================================
+
+pub type int8_t    = i8;
+pub type int16_t   = i16;
+pub type int32_t   = i32;
+pub type int64_t   = i64;
+pub type uint8_t   = u8;
+pub type uint16_t  = u16;
+pub type uint32_t  = u32;
+pub type uint64_t  = u64;
+
+// ============================================================================
+// Minimum-width types (same as exact-width on 64-bit)
+// ============================================================================
+
+pub type int_least8_t   = i8;
+pub type int_least16_t  = i16;
+pub type int_least32_t  = i32;
+pub type int_least64_t  = i64;
+pub type uint_least8_t  = u8;
+pub type uint_least16_t = u16;
+pub type uint_least32_t = u32;
+pub type uint_least64_t = u64;
+
+// ============================================================================
+// Fastest minimum-width types
+// ============================================================================
+
+pub type int_fast8_t   = i8;
+pub type int_fast16_t  = i64;
+pub type int_fast32_t  = i64;
+pub type int_fast64_t  = i64;
+pub type uint_fast8_t  = u8;
+pub type uint_fast16_t = u64;
+pub type uint_fast32_t = u64;
+pub type uint_fast64_t = u64;
+
+// ============================================================================
+// Pointer-width types
+// ============================================================================
+
+pub type intptr_t  = i64;
+pub type uintptr_t = u64;
+pub type intmax_t  = i64;
+pub type uintmax_t = u64;
+pub type ptrdiff_t = i64;
+pub type size_t    = u64;
+pub type ssize_t   = i64;
+
+// ============================================================================
+// Limits
+// ============================================================================
+
+pub const INT8_MIN: i8     = -128;
+pub const INT8_MAX: i8     = 127;
+pub const UINT8_MAX: u8    = 255;
+pub const INT16_MIN: i16   = -32768;
+pub const INT16_MAX: i16   = 32767;
+pub const UINT16_MAX: u16  = 65535;
+pub const INT32_MIN: i32   = -2147483648;
+pub const INT32_MAX: i32   = 2147483647;
+pub const UINT32_MAX: u32  = 4294967295;
+pub const INT64_MIN: i64   = -9223372036854775808;
+pub const INT64_MAX: i64   = 9223372036854775807;
+pub const UINT64_MAX: u64  = 18446744073709551615;
+
+pub const INTMAX_MIN: i64  = -9223372036854775808;
+pub const INTMAX_MAX: i64  = 9223372036854775807;
+pub const UINTMAX_MAX: u64 = 18446744073709551615;
+
+pub const INTPTR_MIN: i64  = -9223372036854775808;
+pub const INTPTR_MAX: i64  = 9223372036854775807;
+pub const UINTPTR_MAX: u64 = 18446744073709551615;
+
+pub const PTRDIFF_MIN: i64 = -9223372036854775808;
+pub const PTRDIFF_MAX: i64 = 9223372036854775807;
+
+pub const SIZE_MAX: u64    = 18446744073709551615;
+
+pub const SIG_ATOMIC_MIN: i32 = -2147483648;
+pub const SIG_ATOMIC_MAX: i32 = 2147483647;
+
+pub const WCHAR_MIN: i32   = 0;
+pub const WCHAR_MAX: i32   = 2147483647;
+
+pub const WINT_MIN: u32    = 0;
+pub const WINT_MAX: u32    = 4294967295;

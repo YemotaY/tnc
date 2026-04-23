@@ -1,0 +1,254 @@
+// ============================================================================
+// tnC Test Suite — Compiler Tests
+// ============================================================================
+// Tests for the lexer, parser, and basic language semantics.
+
+use std.test;
+
+// ---- Arithmetic tests ----
+
+fn test_arithmetic() {
+    test.suite("Arithmetic");
+
+    test.check_eq_i64("addition", 2 + 3, 5);
+    test.check_eq_i64("subtraction", 10 - 7, 3);
+    test.check_eq_i64("multiplication", 6 * 7, 42);
+    test.check_eq_i64("division", 100 / 4, 25);
+    test.check_eq_i64("modulo", 17 % 5, 2);
+    test.check_eq_i64("negative", -42, -42);
+    test.check_eq_i64("precedence: add/mul", 2 + 3 * 4, 14);
+    test.check_eq_i64("precedence: parens", (2 + 3) * 4, 20);
+    test.check_eq_i64("chained", 1 + 2 + 3 + 4, 10);
+    test.check_eq_i64("mixed ops", 10 - 3 * 2 + 1, 5);
+}
+
+// ---- Bitwise tests ----
+
+fn test_bitwise() {
+    test.suite("Bitwise Operations");
+
+    test.check_eq_u64("and", @as(u64, 0xFF) & @as(u64, 0x0F), 0x0F);
+    test.check_eq_u64("or", @as(u64, 0xF0) | @as(u64, 0x0F), 0xFF);
+    test.check_eq_u64("xor", @as(u64, 0xFF) ^ @as(u64, 0x0F), 0xF0);
+    test.check_eq_u64("shift left", @as(u64, 1) << 8, 256);
+    test.check_eq_u64("shift right", @as(u64, 256) >> 4, 16);
+}
+
+// ---- Control flow tests ----
+
+fn test_control_flow() {
+    test.suite("Control Flow");
+
+    // if-else
+    let x = if true { 1 } else { 2 };
+    test.check_eq_i64("if-expr: true", x, 1);
+
+    let y = if false { 1 } else { 2 };
+    test.check_eq_i64("if-expr: false", y, 2);
+
+    // while loop
+    var sum: i64 = 0;
+    var i: i64 = 1;
+    while i <= 10 {
+        sum = sum + i;
+        i = i + 1;
+    }
+    test.check_eq_i64("while: sum 1..10", sum, 55);
+
+    // for loop
+    var product: i64 = 1;
+    for var j: i64 = 1; j <= 5; j = j + 1 {
+        product = product * j;
+    }
+    test.check_eq_i64("for: 5 factorial", product, 120);
+
+    // loop with break
+    var count: i64 = 0;
+    loop {
+        count = count + 1;
+        if count >= 5 { break; }
+    }
+    test.check_eq_i64("loop/break", count, 5);
+
+    // continue
+    var even_sum: i64 = 0;
+    for var k: i64 = 0; k < 10; k = k + 1 {
+        if k % 2 != 0 { continue; }
+        even_sum = even_sum + k;
+    }
+    test.check_eq_i64("continue: even sum", even_sum, 20); // 0+2+4+6+8
+}
+
+// ---- Variable tests ----
+
+fn test_variables() {
+    test.suite("Variables");
+
+    let immutable: i64 = 42;
+    test.check_eq_i64("let binding", immutable, 42);
+
+    var mutable: i64 = 10;
+    mutable = 20;
+    test.check_eq_i64("var mutation", mutable, 20);
+
+    const ANSWER: i64 = 42;
+    test.check_eq_i64("const", ANSWER, 42);
+
+    // Type inference
+    let inferred = 123;
+    test.check_eq_i64("type inference", inferred, 123);
+}
+
+// ---- Function tests ----
+
+fn add(a: i64, b: i64) -> i64 {
+    return a + b;
+}
+
+fn factorial(n: u64) -> u64 {
+    if n <= 1 { return 1; }
+    return n * factorial(n - 1);
+}
+
+fn fib(n: u64) -> u64 {
+    if n <= 1 { return n; }
+    var a: u64 = 0;
+    var b: u64 = 1;
+    for var i: u64 = 2; i <= n; i = i + 1 {
+        let t = a + b;
+        a = b;
+        b = t;
+    }
+    return b;
+}
+
+fn test_functions() {
+    test.suite("Functions");
+
+    test.check_eq_i64("simple function", add(3, 4), 7);
+    test.check_eq_u64("recursion: 10!", factorial(10), 3628800);
+    test.check_eq_u64("fibonacci(10)", fib(10), 55);
+    test.check_eq_u64("fibonacci(20)", fib(20), 6765);
+}
+
+// ---- Struct tests ----
+
+struct Vec2 {
+    x: f64,
+    y: f64,
+}
+
+impl Vec2 {
+    fn new(x: f64, y: f64) -> Vec2 {
+        return Vec2 { x: x, y: y };
+    }
+
+    fn add(self, other: Vec2) -> Vec2 {
+        return Vec2 { x: self.x + other.x, y: self.y + other.y };
+    }
+
+    fn dot(self, other: Vec2) -> f64 {
+        return self.x * other.x + self.y * other.y;
+    }
+}
+
+fn test_structs() {
+    test.suite("Structs");
+
+    let v1 = Vec2.new(1.0, 2.0);
+    let v2 = Vec2.new(3.0, 4.0);
+    let v3 = v1.add(v2);
+
+    // Float comparison (approximate)
+    test.check("struct field access x", v3.x > 3.99 and v3.x < 4.01);
+    test.check("struct field access y", v3.y > 5.99 and v3.y < 6.01);
+
+    let d = v1.dot(v2);
+    test.check("dot product", d > 10.99 and d < 11.01); // 1*3 + 2*4 = 11
+}
+
+// ---- Enum / match tests ----
+
+enum Color {
+    Red,
+    Green,
+    Blue,
+    Custom { r: u8, g: u8, b: u8 },
+}
+
+fn color_code(c: Color) -> u32 {
+    match c {
+        Color.Red => return 0xFF0000,
+        Color.Green => return 0x00FF00,
+        Color.Blue => return 0x0000FF,
+        Color.Custom { r, g, b } => {
+            return (@as(u32, r) << 16) | (@as(u32, g) << 8) | @as(u32, b);
+        },
+    }
+}
+
+fn test_enums() {
+    test.suite("Enums / Match");
+
+    test.check_eq_u64("match: Red", @as(u64, color_code(Color.Red)), 0xFF0000);
+    test.check_eq_u64("match: Green", @as(u64, color_code(Color.Green)), 0x00FF00);
+    test.check_eq_u64("match: Blue", @as(u64, color_code(Color.Blue)), 0x0000FF);
+    test.check_eq_u64("match: Custom",
+        @as(u64, color_code(Color.Custom { r: 128, g: 64, b: 32 })),
+        @as(u64, (128 << 16) | (64 << 8) | 32));
+}
+
+// ---- Array / Slice tests ----
+
+fn test_arrays() {
+    test.suite("Arrays / Slices");
+
+    let arr = [10, 20, 30, 40, 50];
+    test.check_eq_i64("array index 0", arr[0], 10);
+    test.check_eq_i64("array index 4", arr[4], 50);
+
+    let slice = arr[1..4];
+    test.check_eq_u64("slice length", @as(u64, slice.len), 3);
+    test.check_eq_i64("slice index 0", slice[0], 20);
+    test.check_eq_i64("slice index 2", slice[2], 40);
+
+    // Sum with loop
+    var sum: i64 = 0;
+    for var i: usize = 0; i < 5; i = i + 1 {
+        sum = sum + arr[i];
+    }
+    test.check_eq_i64("array sum", sum, 150);
+}
+
+// ---- Comparison tests ----
+
+fn test_comparisons() {
+    test.suite("Comparisons");
+
+    test.check("less than", 3 < 5);
+    test.check("greater than", 5 > 3);
+    test.check("less or equal", 3 <= 3);
+    test.check("greater or equal", 5 >= 5);
+    test.check("equal", 42 == 42);
+    test.check("not equal", 42 != 43);
+    test.check("logical and", true and true);
+    test.check("logical or: t|f", true or false);
+    test.check("logical not", !false);
+    test.check("complex: !(a && !b)", !(true and !true));
+}
+
+// ---- Main ----
+
+@[export("main")]
+fn main() -> i32 {
+    test_arithmetic();
+    test_bitwise();
+    test_control_flow();
+    test_variables();
+    test_functions();
+    test_structs();
+    test_enums();
+    test_arrays();
+    test_comparisons();
+    return test.summary();
+}

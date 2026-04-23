@@ -1,0 +1,1181 @@
+// ============================================================================
+// tnC Compiler — Intermediate Representation
+// ============================================================================
+// Three-address code IR for optimization and code generation.
+
+mod compiler.ir;
+
+use std.mem;
+use std.str;
+
+pub enum IROpcode {
+    // Constants
+    LoadImm,        // dst = immediate value
+    LoadAddr,       // dst = address of symbol
+    LoadString,     // dst = address of string constant
+
+    // Arithmetic
+    Add, Sub, Mul, Div, Mod,
+    Neg,
+
+    // Bitwise
+    BitAnd, BitOr, BitXor, BitNot,
+    Shl, Shr,
+
+    // Comparison (result is 0 or 1)
+    CmpEq, CmpNe, CmpLt, CmpGt, CmpLe, CmpGe,
+
+    // Logical
+    LogAnd, LogOr, LogNot,
+
+    // Memory
+    Load,           // dst = *src (load from memory)
+    Store,          // *dst = src (store to memory)
+    LoadField,      // dst = src.field (struct field access)
+    StoreField,     // dst.field = src
+    LoadElement,    // dst = src[index] (array/slice element)
+    StoreElement,   // dst[index] = src
+
+    // Control flow
+    Jump,           // unconditional jump to label
+    JumpIf,         // jump if condition is nonzero
+    JumpIfNot,      // jump if condition is zero
+    Call,           // call function
+    Return,         // return from function
+    Label,          // define a label
+
+    // Stack
+    Alloca,         // allocate local variable on stack
+    FrameAddr,      // get address of stack slot / @frame_address(level)
+    ReturnAddr,     // @return_address(level) — get return address at nesting level
+    StackPtr,       // @stack_pointer() — get current rsp value
+    StackSave,      // @stack_save() — save stack state (returns opaque token)
+    StackRestore,   // @stack_restore(token) — restore stack to saved state
+
+    // Type conversion
+    ZeroExtend,
+    SignExtend,
+    Truncate,
+    IntToFloat,
+    FloatToInt,
+    BitCast,
+
+    // Local variables
+    LoadLocal,      // dst = load local variable by name/offset from frame
+    StoreLocal,     // store value to local variable by name/offset
+
+    // System
+    Syscall,        // invoke Linux syscall
+
+    // Special
+    Nop,
+    Phi,            // SSA phi node (for optimization)
+}
+
+pub struct IRValue {
+    id: u32,
+    name: []u8,
+    is_temp: bool,
+}
+
+pub struct IRInstr {
+    opcode: IROpcode,
+    dst: IRValue,
+    src1: IRValue,
+    src2: IRValue,
+    imm: i64,
+    label: []u8,
+    type_size: u32,     // size in bytes for loads/stores
+}
+
+pub struct IRBlock {
+    label: []u8,
+    instrs: *mut IRInstr,
+    instr_count: u32,
+    instr_capacity: u32,
+}
+
+pub struct IRFunction {
+    name: []u8,
+    params: *[]IRValue,
+    return_size: u32,
+    blocks: *mut IRBlock,
+    block_count: u32,
+    local_size: u32,        // total stack frame size
+    is_export: bool,
+}
+
+pub struct IRModule {
+    functions: *mut IRFunction,
+    fn_count: u32,
+    strings: *mut []u8,
+    string_count: u32,
+    globals: *mut IRValue,
+    global_count: u32,
+}
+
+impl IRModule {
+    pub fn to_string(self) -> []u8 {
+        // Serialize IR to human-readable text
+        var buf = mem.alloc[u8](65536);
+        var pos: u32 = 0;
+
+        for var i: u32 = 0; i < self.fn_count; i = i + 1 {
+            let func = self.functions[i];
+            // fn name:
+            pos = str.copy_into(buf, pos, "fn ");
+            pos = str.copy_into(buf, pos, func.name);
+            pos = str.copy_into(buf, pos, ":\n");
+
+            for var j: u32 = 0; j < func.block_count; j = j + 1 {
+                let block = func.blocks[j];
+                pos = str.copy_into(buf, pos, "  ");
+                pos = str.copy_into(buf, pos, block.label);
+                pos = str.copy_into(buf, pos, ":\n");
+
+                for var k: u32 = 0; k < block.instr_count; k = k + 1 {
+                    pos = str.copy_into(buf, pos, "    ");
+                    pos = self.format_instr(buf, pos, &block.instrs[k]);
+                    pos = str.copy_into(buf, pos, "\n");
+                }
+            }
+            pos = str.copy_into(buf, pos, "\n");
+        }
+
+        return buf[0..pos];
+    }
+
+    fn format_instr(self, buf: *mut u8, pos: u32, instr: *IRInstr) -> u32 {
+        // Format: dst = opcode src1, src2
+        var p = pos;
+        if instr.dst.id != 0 {
+            p = str.copy_into(buf, p, instr.dst.name);
+            p = str.copy_into(buf, p, " = ");
+        }
+        p = str.copy_into(buf, p, opcode_name(instr.opcode));
+        if instr.src1.id != 0 {
+            p = str.copy_into(buf, p, " ");
+            p = str.copy_into(buf, p, instr.src1.name);
+        }
+        if instr.src2.id != 0 {
+            p = str.copy_into(buf, p, ", ");
+            p = str.copy_into(buf, p, instr.src2.name);
+        }
+        if instr.imm != 0 {
+            p = str.copy_into(buf, p, " #");
+            p = str.format_int(buf, p, instr.imm);
+        }
+        return p;
+    }
+
+    pub fn optimize(mut self) {
+        // Peephole optimizations
+        for var i: u32 = 0; i < self.fn_count; i = i + 1 {
+            self.optimize_function(&self.functions[i]);
+        }
+    }
+
+    fn optimize_function(mut self, func: *mut IRFunction) {
+        for var i: u32 = 0; i < func.block_count; i = i + 1 {
+            self.optimize_block(&func.blocks[i]);
+        }
+    }
+
+    fn optimize_block(mut self, block: *mut IRBlock) {
+        // Constant folding
+        for var i: u32 = 0; i < block.instr_count; i = i + 1 {
+            let instr = &block.instrs[i];
+            // If both sources are LoadImm, fold the operation
+            if i >= 2 {
+                let prev1 = &block.instrs[i - 2];
+                let prev2 = &block.instrs[i - 1];
+                if prev1.opcode == IROpcode.LoadImm and
+                   prev2.opcode == IROpcode.LoadImm {
+                    match instr.opcode {
+                        IROpcode.Add => {
+                            block.instrs[i].opcode = IROpcode.LoadImm;
+                            block.instrs[i].imm = prev1.imm + prev2.imm;
+                        },
+                        IROpcode.Sub => {
+                            block.instrs[i].opcode = IROpcode.LoadImm;
+                            block.instrs[i].imm = prev1.imm - prev2.imm;
+                        },
+                        IROpcode.Mul => {
+                            block.instrs[i].opcode = IROpcode.LoadImm;
+                            block.instrs[i].imm = prev1.imm * prev2.imm;
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+
+        // Dead code elimination
+        // Remove NOPs
+        var write: u32 = 0;
+        for var i: u32 = 0; i < block.instr_count; i = i + 1 {
+            if block.instrs[i].opcode != IROpcode.Nop {
+                block.instrs[write] = block.instrs[i];
+                write = write + 1;
+            }
+        }
+        block.instr_count = write;
+    }
+}
+
+fn opcode_name(op: IROpcode) -> []u8 {
+    match op {
+        IROpcode.LoadImm => return "loadimm",
+        IROpcode.LoadAddr => return "loadaddr",
+        IROpcode.LoadString => return "loadstr",
+        IROpcode.Add => return "add",
+        IROpcode.Sub => return "sub",
+        IROpcode.Mul => return "mul",
+        IROpcode.Div => return "div",
+        IROpcode.Mod => return "mod",
+        IROpcode.Neg => return "neg",
+        IROpcode.BitAnd => return "and",
+        IROpcode.BitOr => return "or",
+        IROpcode.BitXor => return "xor",
+        IROpcode.BitNot => return "not",
+        IROpcode.Shl => return "shl",
+        IROpcode.Shr => return "shr",
+        IROpcode.CmpEq => return "cmpeq",
+        IROpcode.CmpNe => return "cmpne",
+        IROpcode.CmpLt => return "cmplt",
+        IROpcode.CmpGt => return "cmpgt",
+        IROpcode.CmpLe => return "cmple",
+        IROpcode.CmpGe => return "cmpge",
+        IROpcode.Load => return "load",
+        IROpcode.Store => return "store",
+        IROpcode.Jump => return "jmp",
+        IROpcode.JumpIf => return "jif",
+        IROpcode.JumpIfNot => return "jifn",
+        IROpcode.Call => return "call",
+        IROpcode.Return => return "ret",
+        IROpcode.Label => return "label",
+        IROpcode.Alloca => return "alloca",
+        IROpcode.FrameAddr => return "frameaddr",
+        IROpcode.ReturnAddr => return "retaddr",
+        IROpcode.StackPtr => return "stackptr",
+        IROpcode.StackSave => return "stacksave",
+        IROpcode.StackRestore => return "stackrestore",
+        IROpcode.Syscall => return "syscall",
+        IROpcode.LoadLocal => return "loadlocal",
+        IROpcode.StoreLocal => return "storelocal",
+        IROpcode.Nop => return "nop",
+        _ => return "???",
+    }
+}
+
+// ============================================================================
+// IR Generator (AST -> IR)
+// ============================================================================
+
+// Local variable tracking for stack frame layout
+struct LocalVar {
+    name: []u8,
+    offset: u32,       // offset from rbp (negative direction)
+    size: u32,
+}
+
+pub struct IRGenerator {
+    module: IRModule,
+    current_fn: *mut IRFunction,
+    current_block: *mut IRBlock,
+    temp_counter: u32,
+    label_counter: u32,
+    string_literals: *mut []u8,
+    string_count: u32,
+    // Local variable table (per function, reset on each gen_function)
+    locals: *mut LocalVar,
+    local_count: u32,
+    local_offset: u32,      // next available offset below rbp
+    // Break/continue target label stack
+    break_labels: *mut []u8,
+    continue_labels: *mut []u8,
+    loop_depth: u32,
+}
+
+impl IRGenerator {
+    pub fn new() -> IRGenerator {
+        return IRGenerator {
+            module: IRModule {
+                functions: mem.alloc[IRFunction](64),
+                fn_count: 0,
+                strings: mem.alloc[[]u8](256),
+                string_count: 0,
+                globals: mem.alloc[IRValue](64),
+                global_count: 0,
+            },
+            current_fn: null,
+            current_block: null,
+            temp_counter: 0,
+            label_counter: 0,
+            string_literals: mem.alloc[[]u8](256),
+            string_count: 0,
+            locals: mem.alloc[LocalVar](128),
+            local_count: 0,
+            local_offset: 0,
+            break_labels: mem.alloc[[]u8](16),
+            continue_labels: mem.alloc[[]u8](16),
+            loop_depth: 0,
+        };
+    }
+
+    pub fn generate(mut self, program: Program) -> IRModule {
+        use compiler.parser.{Program, TopLevel};
+
+        for var i: u32 = 0; i < program.item_count; i = i + 1 {
+            match program.items[i] {
+                TopLevel.Function(decl) => self.gen_function(decl),
+                _ => {},
+            }
+        }
+
+        // Propagate string literals to module for codegen .data section
+        for var i: u32 = 0; i < self.string_count; i = i + 1 {
+            self.module.strings[i] = self.string_literals[i];
+        }
+        self.module.string_count = self.string_count;
+
+        return self.module;
+    }
+
+    fn new_temp(mut self) -> IRValue {
+        self.temp_counter = self.temp_counter + 1;
+        return IRValue {
+            id: self.temp_counter,
+            name: str.format("t{}", self.temp_counter),
+            is_temp: true,
+        };
+    }
+
+    fn new_label(mut self) -> []u8 {
+        self.label_counter = self.label_counter + 1;
+        return str.format(".L{}", self.label_counter);
+    }
+
+    fn emit(mut self, instr: IRInstr) {
+        let block = self.current_block;
+        if block.instr_count >= block.instr_capacity {
+            block.instr_capacity = block.instr_capacity * 2;
+            block.instrs = mem.realloc[IRInstr](block.instrs, block.instr_capacity);
+        }
+        block.instrs[block.instr_count] = instr;
+        block.instr_count = block.instr_count + 1;
+    }
+
+    fn gen_function(mut self, decl: FnDecl) {
+        use compiler.parser.FnDecl;
+
+        let func_idx = self.module.fn_count;
+
+        // Build parameter list from declaration
+        var params: *[]IRValue = null;
+        if decl.params.len > 0 {
+            params = mem.alloc[IRValue](decl.params.len);
+            for var pi: u32 = 0; pi < decl.params.len; pi = pi + 1 {
+                params[pi] = IRValue {
+                    id: pi + 1,
+                    name: decl.params[pi].name,
+                    is_temp: false,
+                };
+            }
+        }
+
+        self.module.functions[func_idx] = IRFunction {
+            name: decl.name,
+            params: params,
+            return_size: 8,
+            blocks: mem.alloc[IRBlock](64),
+            block_count: 0,
+            local_size: 0,
+            is_export: decl.is_public,
+        };
+        self.current_fn = &self.module.functions[func_idx];
+        self.module.fn_count = self.module.fn_count + 1;
+
+        // Reset per-function local variable state
+        self.local_count = 0;
+        self.local_offset = 0;
+        self.loop_depth = 0;
+
+        // Register parameters as local variables
+        // The codegen spills register params to [rbp - param_base - i*8]
+        // where param_base = (save_count+1)*8. The IR records offsets
+        // and the codegen will use these for LoadLocal/StoreLocal.
+        // We assign parameter offsets sequentially; the codegen prologue
+        // spills them to matching offsets.
+        for var pi: u32 = 0; pi < decl.params.len; pi = pi + 1 {
+            self.local_offset = self.local_offset + 8;
+            self.locals[self.local_count] = LocalVar {
+                name: decl.params[pi].name,
+                offset: self.local_offset,
+                size: 8,
+            };
+            self.local_count = self.local_count + 1;
+        }
+
+        // Create entry block
+        let entry = self.add_block("entry");
+        self.current_block = entry;
+
+        // Generate body
+        if decl.body != null {
+            self.gen_block(decl.body);
+        }
+
+        // local_size = total offset used (params + locals)
+        self.current_fn.local_size = self.local_offset;
+    }
+
+    fn define_local(mut self, name: []u8, size: u32) -> u32 {
+        let aligned_size = (size + 7) & 0xFFFFFFF8;
+        self.local_offset = self.local_offset + aligned_size;
+        self.locals[self.local_count] = LocalVar {
+            name: name,
+            offset: self.local_offset,
+            size: aligned_size,
+        };
+        self.local_count = self.local_count + 1;
+        return self.local_offset;
+    }
+
+    fn find_local(self, name: []u8) -> i32 {
+        // Returns the offset (positive, to be negated from rbp) or -1 if not found
+        for var i: u32 = 0; i < self.local_count; i = i + 1 {
+            if str.eq(self.locals[i].name, name) {
+                return @as(i32, self.locals[i].offset);
+            }
+        }
+        return -1;
+    }
+
+    fn add_block(mut self, label: []u8) -> *mut IRBlock {
+        let func = self.current_fn;
+        let idx = func.block_count;
+        func.blocks[idx] = IRBlock {
+            label: label,
+            instrs: mem.alloc[IRInstr](64),
+            instr_count: 0,
+            instr_capacity: 64,
+        };
+        func.block_count = func.block_count + 1;
+        return &func.blocks[idx];
+    }
+
+    fn gen_block(mut self, block: *Block) {
+        use compiler.parser.Block;
+
+        for var i: u32 = 0; i < block.stmts.len; i = i + 1 {
+            self.gen_stmt(&block.stmts[i]);
+        }
+    }
+
+    fn gen_stmt(mut self, stmt: *Stmt) {
+        use compiler.parser.{Stmt, Expr, ForKind};
+
+        match stmt.* {
+            Stmt.ExprStmt(expr) => {
+                self.gen_expr(expr);
+            },
+            Stmt.Return(value) => {
+                if value != null {
+                    let result = self.gen_expr(value);
+                    self.emit(IRInstr {
+                        opcode: IROpcode.Return,
+                        dst: IRValue { id: 0, name: "", is_temp: false },
+                        src1: result,
+                        src2: IRValue { id: 0, name: "", is_temp: false },
+                        imm: 0,
+                        label: "",
+                        type_size: 8,
+                    });
+                } else {
+                    self.emit(IRInstr {
+                        opcode: IROpcode.Return,
+                        dst: IRValue { id: 0, name: "", is_temp: false },
+                        src1: IRValue { id: 0, name: "", is_temp: false },
+                        src2: IRValue { id: 0, name: "", is_temp: false },
+                        imm: 0,
+                        label: "",
+                        type_size: 0,
+                    });
+                }
+            },
+            Stmt.VarDecl(decl) => {
+                // Allocate a local variable on the stack
+                let offset = self.define_local(decl.name, 8);
+
+                if decl.value != null {
+                    // Evaluate initializer and store to local
+                    let value = self.gen_expr(decl.value);
+                    self.emit(IRInstr {
+                        opcode: IROpcode.StoreLocal,
+                        dst: IRValue { id: 0, name: decl.name, is_temp: false },
+                        src1: value,
+                        src2: IRValue { id: 0, name: "", is_temp: false },
+                        imm: @as(i64, offset),
+                        label: decl.name,
+                        type_size: 8,
+                    });
+                }
+            },
+            Stmt.Assign(target, value) => {
+                // Evaluate the value
+                let val = self.gen_expr(value);
+
+                // Determine the target — must be an identifier (local variable)
+                match target.* {
+                    Expr.Identifier(name) => {
+                        let offset = self.find_local(name);
+                        if offset >= 0 {
+                            self.emit(IRInstr {
+                                opcode: IROpcode.StoreLocal,
+                                dst: IRValue { id: 0, name: name, is_temp: false },
+                                src1: val,
+                                src2: IRValue { id: 0, name: "", is_temp: false },
+                                imm: @as(i64, offset),
+                                label: name,
+                                type_size: 8,
+                            });
+                        }
+                    },
+                    Expr.Deref(inner) => {
+                        // *ptr = value → Store
+                        let addr = self.gen_expr(inner);
+                        self.emit(IRInstr {
+                            opcode: IROpcode.Store,
+                            dst: addr,
+                            src1: val,
+                            src2: IRValue { id: 0, name: "", is_temp: false },
+                            imm: 0,
+                            label: "",
+                            type_size: 8,
+                        });
+                    },
+                    _ => {
+                        // Field access or array index store — generate target addr + store
+                        let addr = self.gen_expr(target);
+                        self.emit(IRInstr {
+                            opcode: IROpcode.Store,
+                            dst: addr,
+                            src1: val,
+                            src2: IRValue { id: 0, name: "", is_temp: false },
+                            imm: 0,
+                            label: "",
+                            type_size: 8,
+                        });
+                    },
+                }
+            },
+            Stmt.If(cond, then_block, else_stmt) => {
+                // if (cond) { then } [else { else }]
+                //
+                // IR:
+                //   eval cond → push result
+                //   JumpIfNot .else_label (or .end_label if no else)
+                //   [then block]
+                //   Jump .end_label
+                //   Label .else_label
+                //   [else block]
+                //   Label .end_label
+
+                let cond_val = self.gen_expr(cond);
+
+                if else_stmt != null {
+                    let else_label = self.new_label();
+                    let end_label = self.new_label();
+
+                    // JumpIfNot → else
+                    self.emit(IRInstr {
+                        opcode: IROpcode.JumpIfNot,
+                        dst: IRValue { id: 0, name: "", is_temp: false },
+                        src1: cond_val,
+                        src2: IRValue { id: 0, name: "", is_temp: false },
+                        imm: 0,
+                        label: else_label,
+                        type_size: 0,
+                    });
+
+                    // Then block
+                    self.gen_block(then_block);
+
+                    // Jump → end (skip else)
+                    self.emit(IRInstr {
+                        opcode: IROpcode.Jump,
+                        dst: IRValue { id: 0, name: "", is_temp: false },
+                        src1: IRValue { id: 0, name: "", is_temp: false },
+                        src2: IRValue { id: 0, name: "", is_temp: false },
+                        imm: 0,
+                        label: end_label,
+                        type_size: 0,
+                    });
+
+                    // Else label
+                    self.emit(IRInstr {
+                        opcode: IROpcode.Label,
+                        dst: IRValue { id: 0, name: "", is_temp: false },
+                        src1: IRValue { id: 0, name: "", is_temp: false },
+                        src2: IRValue { id: 0, name: "", is_temp: false },
+                        imm: 0,
+                        label: else_label,
+                        type_size: 0,
+                    });
+
+                    // Else block (which is a Stmt — could be If for else-if chains)
+                    self.gen_stmt(else_stmt);
+
+                    // End label
+                    self.emit(IRInstr {
+                        opcode: IROpcode.Label,
+                        dst: IRValue { id: 0, name: "", is_temp: false },
+                        src1: IRValue { id: 0, name: "", is_temp: false },
+                        src2: IRValue { id: 0, name: "", is_temp: false },
+                        imm: 0,
+                        label: end_label,
+                        type_size: 0,
+                    });
+                } else {
+                    let end_label = self.new_label();
+
+                    // JumpIfNot → end
+                    self.emit(IRInstr {
+                        opcode: IROpcode.JumpIfNot,
+                        dst: IRValue { id: 0, name: "", is_temp: false },
+                        src1: cond_val,
+                        src2: IRValue { id: 0, name: "", is_temp: false },
+                        imm: 0,
+                        label: end_label,
+                        type_size: 0,
+                    });
+
+                    // Then block
+                    self.gen_block(then_block);
+
+                    // End label
+                    self.emit(IRInstr {
+                        opcode: IROpcode.Label,
+                        dst: IRValue { id: 0, name: "", is_temp: false },
+                        src1: IRValue { id: 0, name: "", is_temp: false },
+                        src2: IRValue { id: 0, name: "", is_temp: false },
+                        imm: 0,
+                        label: end_label,
+                        type_size: 0,
+                    });
+                }
+            },
+            Stmt.While(cond, body) => {
+                // while (cond) { body }
+                //
+                // IR:
+                //   Label .loop_start
+                //   eval cond → push result
+                //   JumpIfNot .loop_end
+                //   [body]
+                //   Jump .loop_start
+                //   Label .loop_end
+
+                let start_label = self.new_label();
+                let end_label = self.new_label();
+
+                // Push break/continue targets
+                self.break_labels[self.loop_depth] = end_label;
+                self.continue_labels[self.loop_depth] = start_label;
+                self.loop_depth = self.loop_depth + 1;
+
+                // Loop start
+                self.emit(IRInstr {
+                    opcode: IROpcode.Label,
+                    dst: IRValue { id: 0, name: "", is_temp: false },
+                    src1: IRValue { id: 0, name: "", is_temp: false },
+                    src2: IRValue { id: 0, name: "", is_temp: false },
+                    imm: 0,
+                    label: start_label,
+                    type_size: 0,
+                });
+
+                // Evaluate condition
+                let cond_val = self.gen_expr(cond);
+
+                // JumpIfNot → end
+                self.emit(IRInstr {
+                    opcode: IROpcode.JumpIfNot,
+                    dst: IRValue { id: 0, name: "", is_temp: false },
+                    src1: cond_val,
+                    src2: IRValue { id: 0, name: "", is_temp: false },
+                    imm: 0,
+                    label: end_label,
+                    type_size: 0,
+                });
+
+                // Body
+                self.gen_block(body);
+
+                // Jump → start
+                self.emit(IRInstr {
+                    opcode: IROpcode.Jump,
+                    dst: IRValue { id: 0, name: "", is_temp: false },
+                    src1: IRValue { id: 0, name: "", is_temp: false },
+                    src2: IRValue { id: 0, name: "", is_temp: false },
+                    imm: 0,
+                    label: start_label,
+                    type_size: 0,
+                });
+
+                // Loop end
+                self.emit(IRInstr {
+                    opcode: IROpcode.Label,
+                    dst: IRValue { id: 0, name: "", is_temp: false },
+                    src1: IRValue { id: 0, name: "", is_temp: false },
+                    src2: IRValue { id: 0, name: "", is_temp: false },
+                    imm: 0,
+                    label: end_label,
+                    type_size: 0,
+                });
+
+                // Pop break/continue targets
+                self.loop_depth = self.loop_depth - 1;
+            },
+            Stmt.Loop(body) => {
+                // loop { body }  — infinite loop, break to exit
+                let start_label = self.new_label();
+                let end_label = self.new_label();
+
+                self.break_labels[self.loop_depth] = end_label;
+                self.continue_labels[self.loop_depth] = start_label;
+                self.loop_depth = self.loop_depth + 1;
+
+                // Loop start
+                self.emit(IRInstr {
+                    opcode: IROpcode.Label,
+                    dst: IRValue { id: 0, name: "", is_temp: false },
+                    src1: IRValue { id: 0, name: "", is_temp: false },
+                    src2: IRValue { id: 0, name: "", is_temp: false },
+                    imm: 0,
+                    label: start_label,
+                    type_size: 0,
+                });
+
+                // Body
+                self.gen_block(body);
+
+                // Jump → start
+                self.emit(IRInstr {
+                    opcode: IROpcode.Jump,
+                    dst: IRValue { id: 0, name: "", is_temp: false },
+                    src1: IRValue { id: 0, name: "", is_temp: false },
+                    src2: IRValue { id: 0, name: "", is_temp: false },
+                    imm: 0,
+                    label: start_label,
+                    type_size: 0,
+                });
+
+                // Loop end (break target)
+                self.emit(IRInstr {
+                    opcode: IROpcode.Label,
+                    dst: IRValue { id: 0, name: "", is_temp: false },
+                    src1: IRValue { id: 0, name: "", is_temp: false },
+                    src2: IRValue { id: 0, name: "", is_temp: false },
+                    imm: 0,
+                    label: end_label,
+                    type_size: 0,
+                });
+
+                self.loop_depth = self.loop_depth - 1;
+            },
+            Stmt.For(for_kind, body) => {
+                // C-style: for (init; cond; step) { body }
+                // Iterator: for x in expr { body } (simplified to while)
+
+                match for_kind {
+                    ForKind.CStyle(init, cond, step) => {
+                        // Execute init
+                        self.gen_stmt(init);
+
+                        let start_label = self.new_label();
+                        let end_label = self.new_label();
+                        let step_label = self.new_label();
+
+                        self.break_labels[self.loop_depth] = end_label;
+                        self.continue_labels[self.loop_depth] = step_label;
+                        self.loop_depth = self.loop_depth + 1;
+
+                        // Loop start
+                        self.emit(IRInstr {
+                            opcode: IROpcode.Label,
+                            dst: IRValue { id: 0, name: "", is_temp: false },
+                            src1: IRValue { id: 0, name: "", is_temp: false },
+                            src2: IRValue { id: 0, name: "", is_temp: false },
+                            imm: 0,
+                            label: start_label,
+                            type_size: 0,
+                        });
+
+                        // Condition
+                        if cond != null {
+                            let cond_val = self.gen_expr(cond);
+                            self.emit(IRInstr {
+                                opcode: IROpcode.JumpIfNot,
+                                dst: IRValue { id: 0, name: "", is_temp: false },
+                                src1: cond_val,
+                                src2: IRValue { id: 0, name: "", is_temp: false },
+                                imm: 0,
+                                label: end_label,
+                                type_size: 0,
+                            });
+                        }
+
+                        // Body
+                        self.gen_block(body);
+
+                        // Step label (continue target)
+                        self.emit(IRInstr {
+                            opcode: IROpcode.Label,
+                            dst: IRValue { id: 0, name: "", is_temp: false },
+                            src1: IRValue { id: 0, name: "", is_temp: false },
+                            src2: IRValue { id: 0, name: "", is_temp: false },
+                            imm: 0,
+                            label: step_label,
+                            type_size: 0,
+                        });
+
+                        // Step statement
+                        if step != null {
+                            self.gen_stmt(step);
+                        }
+
+                        // Jump → start
+                        self.emit(IRInstr {
+                            opcode: IROpcode.Jump,
+                            dst: IRValue { id: 0, name: "", is_temp: false },
+                            src1: IRValue { id: 0, name: "", is_temp: false },
+                            src2: IRValue { id: 0, name: "", is_temp: false },
+                            imm: 0,
+                            label: start_label,
+                            type_size: 0,
+                        });
+
+                        // End
+                        self.emit(IRInstr {
+                            opcode: IROpcode.Label,
+                            dst: IRValue { id: 0, name: "", is_temp: false },
+                            src1: IRValue { id: 0, name: "", is_temp: false },
+                            src2: IRValue { id: 0, name: "", is_temp: false },
+                            imm: 0,
+                            label: end_label,
+                            type_size: 0,
+                        });
+
+                        self.loop_depth = self.loop_depth - 1;
+                    },
+                    ForKind.Iterator(var_name, iterable) => {
+                        // for x in expr { body }
+                        // TODO: proper iterator protocol
+                        // For now: treat as no-op (iterable ranges need runtime support)
+                    },
+                }
+            },
+            Stmt.Block(block) => {
+                self.gen_block(block);
+            },
+            Stmt.Break => {
+                if self.loop_depth > 0 {
+                    let break_target = self.break_labels[self.loop_depth - 1];
+                    self.emit(IRInstr {
+                        opcode: IROpcode.Jump,
+                        dst: IRValue { id: 0, name: "", is_temp: false },
+                        src1: IRValue { id: 0, name: "", is_temp: false },
+                        src2: IRValue { id: 0, name: "", is_temp: false },
+                        imm: 0,
+                        label: break_target,
+                        type_size: 0,
+                    });
+                }
+            },
+            Stmt.Continue => {
+                if self.loop_depth > 0 {
+                    let continue_target = self.continue_labels[self.loop_depth - 1];
+                    self.emit(IRInstr {
+                        opcode: IROpcode.Jump,
+                        dst: IRValue { id: 0, name: "", is_temp: false },
+                        src1: IRValue { id: 0, name: "", is_temp: false },
+                        src2: IRValue { id: 0, name: "", is_temp: false },
+                        imm: 0,
+                        label: continue_target,
+                        type_size: 0,
+                    });
+                }
+            },
+            _ => {},
+        }
+    }
+
+    fn gen_expr(mut self, expr: *Expr) -> IRValue {
+        use compiler.parser.{Expr, BinOp};
+
+        match expr.* {
+            Expr.IntLiteral(val) => {
+                let dst = self.new_temp();
+                self.emit(IRInstr {
+                    opcode: IROpcode.LoadImm,
+                    dst: dst,
+                    src1: IRValue { id: 0, name: "", is_temp: false },
+                    src2: IRValue { id: 0, name: "", is_temp: false },
+                    imm: val,
+                    label: "",
+                    type_size: 8,
+                });
+                return dst;
+            },
+            Expr.BoolLiteral(val) => {
+                let dst = self.new_temp();
+                self.emit(IRInstr {
+                    opcode: IROpcode.LoadImm,
+                    dst: dst,
+                    src1: IRValue { id: 0, name: "", is_temp: false },
+                    src2: IRValue { id: 0, name: "", is_temp: false },
+                    imm: if val { 1 } else { 0 },
+                    label: "",
+                    type_size: 1,
+                });
+                return dst;
+            },
+            Expr.StringLiteral(text) => {
+                let idx = self.string_count;
+                self.string_literals[idx] = text;
+                self.string_count = self.string_count + 1;
+
+                let dst = self.new_temp();
+                self.emit(IRInstr {
+                    opcode: IROpcode.LoadString,
+                    dst: dst,
+                    src1: IRValue { id: 0, name: "", is_temp: false },
+                    src2: IRValue { id: 0, name: "", is_temp: false },
+                    imm: @as(i64, idx),
+                    label: "",
+                    type_size: 16,
+                });
+                return dst;
+            },
+            Expr.Identifier(name) => {
+                let dst = self.new_temp();
+                let offset = self.find_local(name);
+                if offset >= 0 {
+                    // Local variable — load from stack frame
+                    self.emit(IRInstr {
+                        opcode: IROpcode.LoadLocal,
+                        dst: dst,
+                        src1: IRValue { id: 0, name: name, is_temp: false },
+                        src2: IRValue { id: 0, name: "", is_temp: false },
+                        imm: @as(i64, offset),
+                        label: name,
+                        type_size: 8,
+                    });
+                } else {
+                    // Global symbol — load address
+                    self.emit(IRInstr {
+                        opcode: IROpcode.LoadAddr,
+                        dst: dst,
+                        src1: IRValue { id: 0, name: name, is_temp: false },
+                        src2: IRValue { id: 0, name: "", is_temp: false },
+                        imm: 0,
+                        label: name,
+                        type_size: 8,
+                    });
+                }
+                return dst;
+            },
+            Expr.Binary(op, left, right) => {
+                let l = self.gen_expr(left);
+                let r = self.gen_expr(right);
+                let dst = self.new_temp();
+
+                let opcode = match op {
+                    BinOp.Add => IROpcode.Add,
+                    BinOp.Sub => IROpcode.Sub,
+                    BinOp.Mul => IROpcode.Mul,
+                    BinOp.Div => IROpcode.Div,
+                    BinOp.Mod => IROpcode.Mod,
+                    BinOp.Eq  => IROpcode.CmpEq,
+                    BinOp.Ne  => IROpcode.CmpNe,
+                    BinOp.Lt  => IROpcode.CmpLt,
+                    BinOp.Gt  => IROpcode.CmpGt,
+                    BinOp.Le  => IROpcode.CmpLe,
+                    BinOp.Ge  => IROpcode.CmpGe,
+                    BinOp.BitAnd => IROpcode.BitAnd,
+                    BinOp.BitOr  => IROpcode.BitOr,
+                    BinOp.BitXor => IROpcode.BitXor,
+                    BinOp.Shl    => IROpcode.Shl,
+                    BinOp.Shr    => IROpcode.Shr,
+                    BinOp.And    => IROpcode.LogAnd,
+                    BinOp.Or     => IROpcode.LogOr,
+                };
+
+                self.emit(IRInstr {
+                    opcode: opcode,
+                    dst: dst,
+                    src1: l,
+                    src2: r,
+                    imm: 0,
+                    label: "",
+                    type_size: 8,
+                });
+                return dst;
+            },
+            Expr.Call(target, args) => {
+                // Generate arguments (pushed left-to-right onto virtual stack)
+                for var i: u32 = 0; i < args.len; i = i + 1 {
+                    self.gen_expr(&args[i]);
+                }
+
+                // Extract function name from target expression for fixup label
+                var call_label: []u8 = "";
+                match target.* {
+                    Expr.Identifier(name) => {
+                        call_label = name;
+                    },
+                    _ => {
+                        // Indirect call — generate target expression
+                        let fn_val = self.gen_expr(target);
+                        call_label = fn_val.name;
+                    },
+                }
+
+                let dst = self.new_temp();
+                self.emit(IRInstr {
+                    opcode: IROpcode.Call,
+                    dst: dst,
+                    src1: IRValue { id: 0, name: call_label, is_temp: false },
+                    src2: IRValue { id: 0, name: "", is_temp: false },
+                    imm: @as(i64, args.len),
+                    label: call_label,
+                    type_size: 8,
+                });
+                return dst;
+            },
+            Expr.Builtin(name, args) => {
+                // Lower @-builtins to IR opcodes
+                let dst = self.new_temp();
+
+                if str.eq(name, "frame_address") {
+                    // @frame_address(level) → FrameAddr with imm = level
+                    let level: i64 = if args.len > 0 {
+                        match args[0] {
+                            Expr.IntLiteral(v) => v,
+                            _ => 0,
+                        }
+                    } else { 0 };
+                    self.emit(IRInstr {
+                        opcode: IROpcode.FrameAddr,
+                        dst: dst,
+                        src1: IRValue { id: 0, name: "", is_temp: false },
+                        src2: IRValue { id: 0, name: "", is_temp: false },
+                        imm: level,
+                        label: "",
+                        type_size: 8,
+                    });
+                } else if str.eq(name, "return_address") {
+                    let level: i64 = if args.len > 0 {
+                        match args[0] {
+                            Expr.IntLiteral(v) => v,
+                            _ => 0,
+                        }
+                    } else { 0 };
+                    self.emit(IRInstr {
+                        opcode: IROpcode.ReturnAddr,
+                        dst: dst,
+                        src1: IRValue { id: 0, name: "", is_temp: false },
+                        src2: IRValue { id: 0, name: "", is_temp: false },
+                        imm: level,
+                        label: "",
+                        type_size: 8,
+                    });
+                } else if str.eq(name, "stack_pointer") {
+                    self.emit(IRInstr {
+                        opcode: IROpcode.StackPtr,
+                        dst: dst,
+                        src1: IRValue { id: 0, name: "", is_temp: false },
+                        src2: IRValue { id: 0, name: "", is_temp: false },
+                        imm: 0,
+                        label: "",
+                        type_size: 8,
+                    });
+                } else if str.eq(name, "stack_alloc") {
+                    // @stack_alloc(size) → Alloca with imm = size
+                    let size: i64 = if args.len > 0 {
+                        match args[0] {
+                            Expr.IntLiteral(v) => v,
+                            _ => 0,
+                        }
+                    } else { 0 };
+                    self.emit(IRInstr {
+                        opcode: IROpcode.Alloca,
+                        dst: dst,
+                        src1: IRValue { id: 0, name: "", is_temp: false },
+                        src2: IRValue { id: 0, name: "", is_temp: false },
+                        imm: size,
+                        label: "",
+                        type_size: 8,
+                    });
+                } else if str.eq(name, "stack_save") {
+                    self.emit(IRInstr {
+                        opcode: IROpcode.StackSave,
+                        dst: dst,
+                        src1: IRValue { id: 0, name: "", is_temp: false },
+                        src2: IRValue { id: 0, name: "", is_temp: false },
+                        imm: 0,
+                        label: "",
+                        type_size: 8,
+                    });
+                } else if str.eq(name, "stack_restore") {
+                    // @stack_restore(token) — evaluate token arg first
+                    if args.len > 0 {
+                        self.gen_expr(&args[0]);
+                    }
+                    self.emit(IRInstr {
+                        opcode: IROpcode.StackRestore,
+                        dst: dst,
+                        src1: IRValue { id: 0, name: "", is_temp: false },
+                        src2: IRValue { id: 0, name: "", is_temp: false },
+                        imm: 0,
+                        label: "",
+                        type_size: 0,
+                    });
+                } else if str.eq(name, "as") {
+                    // @as(T, expr) — type cast (codegen uses same size for now)
+                    if args.len >= 2 {
+                        return self.gen_expr(&args[1]);
+                    }
+                } else if str.eq(name, "sizeof") {
+                    // @sizeof(T) — compile-time constant (simplified)
+                    self.emit(IRInstr {
+                        opcode: IROpcode.LoadImm,
+                        dst: dst,
+                        src1: IRValue { id: 0, name: "", is_temp: false },
+                        src2: IRValue { id: 0, name: "", is_temp: false },
+                        imm: 8,  // default to 8 for now; sema resolves exact size
+                        label: "",
+                        type_size: 8,
+                    });
+                } else if str.eq(name, "alignof") {
+                    self.emit(IRInstr {
+                        opcode: IROpcode.LoadImm,
+                        dst: dst,
+                        src1: IRValue { id: 0, name: "", is_temp: false },
+                        src2: IRValue { id: 0, name: "", is_temp: false },
+                        imm: 8,  // default to 8
+                        label: "",
+                        type_size: 8,
+                    });
+                }
+
+                return dst;
+            },
+            _ => {
+                return IRValue { id: 0, name: "_", is_temp: true };
+            },
+        }
+    }
+}

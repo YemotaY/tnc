@@ -1,0 +1,318 @@
+// ============================================================================
+// tnC Standard Library — time (<time.h> equivalent)
+// ============================================================================
+// Time and date functions using Linux syscalls. No libc.
+
+mod std.time;
+
+import std.os;
+import std.mem;
+
+// ============================================================================
+// Types
+// ============================================================================
+
+pub type time_t  = i64;
+pub type clock_t = i64;
+
+pub struct tm {
+    tm_sec: i32,    // seconds [0,60]
+    tm_min: i32,    // minutes [0,59]
+    tm_hour: i32,   // hours [0,23]
+    tm_mday: i32,   // day of month [1,31]
+    tm_mon: i32,    // months since January [0,11]
+    tm_year: i32,   // years since 1900
+    tm_wday: i32,   // days since Sunday [0,6]
+    tm_yday: i32,   // days since January 1 [0,365]
+    tm_isdst: i32,  // daylight saving flag
+}
+
+pub struct timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+// ============================================================================
+// Constants
+// ============================================================================
+
+pub const CLOCKS_PER_SEC: clock_t = 1000000;
+pub const CLOCK_REALTIME: i32   = 0;
+pub const CLOCK_MONOTONIC: i32  = 1;
+pub const TIME_UTC: i32         = 1;
+
+// Days per month (non-leap)
+const DAYS_PER_MONTH: [12]i32 = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+fn is_leap_year(year: i32) -> bool {
+    return (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0);
+}
+
+fn days_in_month(month: i32, year: i32) -> i32 {
+    if month == 1 and is_leap_year(year) { return 29; }
+    return DAYS_PER_MONTH[month];
+}
+
+fn days_in_year(year: i32) -> i32 {
+    if is_leap_year(year) { return 366; }
+    return 365;
+}
+
+// Day of week: Tomohiko Sakamoto's algorithm
+fn day_of_week(y: i32, m: i32, d: i32) -> i32 {
+    let t: [12]i32 = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    var yr = y;
+    if m < 3 { yr = yr - 1; }
+    return (yr + yr / 4 - yr / 100 + yr / 400 + t[m - 1] + d) % 7;
+}
+
+fn day_of_year(year: i32, month: i32, day: i32) -> i32 {
+    var yday: i32 = 0;
+    for var m: i32 = 0; m < month; m = m + 1 {
+        yday = yday + days_in_month(m, year);
+    }
+    return yday + day - 1;
+}
+
+// ============================================================================
+// time, clock, difftime
+// ============================================================================
+
+pub fn time(tloc: *mut time_t) -> time_t {
+    var ts: os.Timespec;
+    os.clock_gettime(CLOCK_REALTIME, &mut ts);
+    let t = ts.tv_sec;
+    if @as(usize, tloc) != 0 { tloc[0] = t; }
+    return t;
+}
+
+pub fn clock() -> clock_t {
+    var ts: os.Timespec;
+    os.clock_gettime(CLOCK_MONOTONIC, &mut ts);
+    return ts.tv_sec * CLOCKS_PER_SEC + ts.tv_nsec / 1000;
+}
+
+pub fn difftime(time1: time_t, time0: time_t) -> f64 {
+    return @as(f64, time1 - time0);
+}
+
+// ============================================================================
+// gmtime, localtime, mktime
+// ============================================================================
+
+var tm_buf: tm;  // Static buffer for gmtime/localtime
+
+pub fn gmtime(timer: *time_t) -> *tm {
+    return gmtime_r(timer, &mut tm_buf);
+}
+
+pub fn gmtime_r(timer: *time_t, result: *mut tm) -> *mut tm {
+    var t = timer[0];
+    result.tm_sec = @as(i32, t % 60); t = t / 60;
+    result.tm_min = @as(i32, t % 60); t = t / 60;
+    result.tm_hour = @as(i32, t % 24); t = t / 24;
+
+    // t is now days since 1970-01-01 (Unix epoch)
+    // Day of week: 1970-01-01 was Thursday (4)
+    result.tm_wday = @as(i32, (t + 4) % 7);
+
+    var year: i32 = 1970;
+    while true {
+        let dy = @as(i64, days_in_year(year));
+        if t < dy { break; }
+        t = t - dy;
+        year = year + 1;
+    }
+    result.tm_year = year - 1900;
+    result.tm_yday = @as(i32, t);
+
+    var month: i32 = 0;
+    while month < 11 {
+        let dm = @as(i64, days_in_month(month, year));
+        if t < dm { break; }
+        t = t - dm;
+        month = month + 1;
+    }
+    result.tm_mon = month;
+    result.tm_mday = @as(i32, t) + 1;
+    result.tm_isdst = 0;
+    return result;
+}
+
+pub fn localtime(timer: *time_t) -> *tm {
+    // No timezone support — return UTC
+    return gmtime(timer);
+}
+
+pub fn localtime_r(timer: *time_t, result: *mut tm) -> *mut tm {
+    return gmtime_r(timer, result);
+}
+
+pub fn mktime(tp: *mut tm) -> time_t {
+    let year = tp.tm_year + 1900;
+    var days: i64 = 0;
+
+    // Days from 1970 to year
+    if year > 1970 {
+        for var y: i32 = 1970; y < year; y = y + 1 {
+            days = days + @as(i64, days_in_year(y));
+        }
+    } else {
+        for var y: i32 = year; y < 1970; y = y + 1 {
+            days = days - @as(i64, days_in_year(y));
+        }
+    }
+
+    // Days in months
+    for var m: i32 = 0; m < tp.tm_mon; m = m + 1 {
+        days = days + @as(i64, days_in_month(m, year));
+    }
+
+    days = days + @as(i64, tp.tm_mday - 1);
+
+    let result = days * 86400 + @as(i64, tp.tm_hour) * 3600 + @as(i64, tp.tm_min) * 60 + @as(i64, tp.tm_sec);
+
+    // Normalize fields
+    tp.tm_wday = @as(i32, (days + 4) % 7);
+    tp.tm_yday = day_of_year(year, tp.tm_mon, tp.tm_mday);
+
+    return result;
+}
+
+// ============================================================================
+// String formatting: asctime, ctime, strftime
+// ============================================================================
+
+var asctime_buf: [26]u8;
+
+const DAY_NAMES: [7]*u8 = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTH_NAMES: [12]*u8 = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+fn write_2digit(buf: *mut u8, pos: usize, val: i32) -> usize {
+    buf[pos] = @as(u8, (val / 10) % 10 + '0');
+    buf[pos + 1] = @as(u8, val % 10 + '0');
+    return pos + 2;
+}
+
+fn copy_str(dest: *mut u8, pos: usize, src: *u8) -> usize {
+    var i: usize = 0;
+    while src[i] != 0 { dest[pos + i] = src[i]; i = i + 1; }
+    return pos + i;
+}
+
+pub fn asctime(tp: *tm) -> *u8 {
+    return asctime_r(tp, &mut asctime_buf[0]);
+}
+
+pub fn asctime_r(tp: *tm, buf: *mut u8) -> *u8 {
+    // "Day Mon DD HH:MM:SS YYYY\n\0"
+    var pos: usize = 0;
+    pos = copy_str(buf, pos, DAY_NAMES[tp.tm_wday]);
+    buf[pos] = ' '; pos = pos + 1;
+    pos = copy_str(buf, pos, MONTH_NAMES[tp.tm_mon]);
+    buf[pos] = ' '; pos = pos + 1;
+    if tp.tm_mday < 10 { buf[pos] = ' '; pos = pos + 1; }
+    else { buf[pos] = @as(u8, tp.tm_mday / 10 + '0'); pos = pos + 1; }
+    buf[pos] = @as(u8, tp.tm_mday % 10 + '0'); pos = pos + 1;
+    buf[pos] = ' '; pos = pos + 1;
+    pos = write_2digit(buf, pos, tp.tm_hour);
+    buf[pos] = ':'; pos = pos + 1;
+    pos = write_2digit(buf, pos, tp.tm_min);
+    buf[pos] = ':'; pos = pos + 1;
+    pos = write_2digit(buf, pos, tp.tm_sec);
+    buf[pos] = ' '; pos = pos + 1;
+    let year = tp.tm_year + 1900;
+    buf[pos] = @as(u8, (year / 1000) % 10 + '0'); pos = pos + 1;
+    buf[pos] = @as(u8, (year / 100) % 10 + '0'); pos = pos + 1;
+    buf[pos] = @as(u8, (year / 10) % 10 + '0'); pos = pos + 1;
+    buf[pos] = @as(u8, year % 10 + '0'); pos = pos + 1;
+    buf[pos] = '\n'; pos = pos + 1;
+    buf[pos] = 0;
+    return buf;
+}
+
+pub fn ctime(timer: *time_t) -> *u8 {
+    return asctime(gmtime(timer));
+}
+
+pub fn ctime_r(timer: *time_t, buf: *mut u8) -> *u8 {
+    var t: tm;
+    gmtime_r(timer, &mut t);
+    return asctime_r(&t, buf);
+}
+
+pub fn strftime(s: *mut u8, maxsize: usize, format: *u8, tp: *tm) -> usize {
+    var i: usize = 0;
+    var pos: usize = 0;
+    while format[i] != 0 and pos < maxsize - 1 {
+        if format[i] != '%' {
+            s[pos] = format[i]; pos = pos + 1; i = i + 1;
+            continue;
+        }
+        i = i + 1;
+        if format[i] == 0 { break; }
+        match format[i] {
+            'Y' => {
+                let year = tp.tm_year + 1900;
+                s[pos] = @as(u8, (year / 1000) % 10 + '0'); pos = pos + 1;
+                s[pos] = @as(u8, (year / 100) % 10 + '0'); pos = pos + 1;
+                s[pos] = @as(u8, (year / 10) % 10 + '0'); pos = pos + 1;
+                s[pos] = @as(u8, year % 10 + '0'); pos = pos + 1;
+            },
+            'm' => {
+                let m = tp.tm_mon + 1;
+                s[pos] = @as(u8, m / 10 + '0'); pos = pos + 1;
+                s[pos] = @as(u8, m % 10 + '0'); pos = pos + 1;
+            },
+            'd' => { pos = write_2digit(s, pos, tp.tm_mday); },
+            'H' => { pos = write_2digit(s, pos, tp.tm_hour); },
+            'M' => { pos = write_2digit(s, pos, tp.tm_min); },
+            'S' => { pos = write_2digit(s, pos, tp.tm_sec); },
+            'A' => { pos = copy_str(s, pos, DAY_NAMES[tp.tm_wday]); },
+            'a' => { pos = copy_str(s, pos, DAY_NAMES[tp.tm_wday]); },
+            'B' => { pos = copy_str(s, pos, MONTH_NAMES[tp.tm_mon]); },
+            'b' | 'h' => { pos = copy_str(s, pos, MONTH_NAMES[tp.tm_mon]); },
+            'j' => {
+                let yd = tp.tm_yday + 1;
+                s[pos] = @as(u8, (yd / 100) % 10 + '0'); pos = pos + 1;
+                s[pos] = @as(u8, (yd / 10) % 10 + '0'); pos = pos + 1;
+                s[pos] = @as(u8, yd % 10 + '0'); pos = pos + 1;
+            },
+            'w' => { s[pos] = @as(u8, tp.tm_wday + '0'); pos = pos + 1; },
+            'n' => { s[pos] = '\n'; pos = pos + 1; },
+            't' => { s[pos] = '\t'; pos = pos + 1; },
+            '%' => { s[pos] = '%'; pos = pos + 1; },
+            _ => { s[pos] = '%'; pos = pos + 1; if pos < maxsize - 1 { s[pos] = format[i]; pos = pos + 1; } },
+        }
+        i = i + 1;
+    }
+    s[pos] = 0;
+    return pos;
+}
+
+// ============================================================================
+// timespec_get (C11)
+// ============================================================================
+
+pub fn timespec_get(ts: *mut timespec, base: i32) -> i32 {
+    if base != TIME_UTC { return 0; }
+    var ots: os.Timespec;
+    os.clock_gettime(CLOCK_REALTIME, &mut ots);
+    ts.tv_sec = ots.tv_sec;
+    ts.tv_nsec = ots.tv_nsec;
+    return TIME_UTC;
+}
+
+// ============================================================================
+// nanosleep
+// ============================================================================
+
+pub fn nanosleep(req: *timespec, rem: *mut timespec) -> i32 {
+    // SYS_NANOSLEEP = 35
+    let ret = os.syscall2(35, @as(i64, req), @as(i64, rem));
+    return @as(i32, ret);
+}
