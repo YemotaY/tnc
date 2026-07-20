@@ -1,7 +1,5 @@
 # tnC — A Truly Independent Systems Programming Language
 
-# This is just an old fun project!
-
 > **"Know your roots."** — tnC is a systems programming language and toolchain
 > built from absolute zero, with no dependency on C or any C-derived compiler,
 > ever. The entire bootstrap chain is auditable, from raw machine code to a
